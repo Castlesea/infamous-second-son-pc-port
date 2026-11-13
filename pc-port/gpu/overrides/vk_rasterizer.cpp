@@ -131,6 +131,13 @@ uint64_t IssImageBase(); // bridge.cpp
 
 namespace Vulkan {
 
+// Learn requests of native passes the command processor dropped without learning (reported by
+// native_passes_rasterizer.inl, NATIVE_PASSES_GATED): 0 resources not bound, 1 feedback loop.
+static std::atomic<u64> g_learn_skipped[2]{};
+static void NativePassLearnSkipped(int why) {
+    g_learn_skipped[why].fetch_add(1, std::memory_order_relaxed);
+}
+
 // ISS_DLSS_PROBE=1 (D0, iss_dlss.h): at the game's T2x resolve, log the DLSS inputs this frame's
 // draws gave and the cached images at those addresses. Rendering is unchanged.
 static void DlssProbe(VideoCore::TextureCache& texture_cache) {
@@ -1678,6 +1685,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline,bool is_indexed,u32
     const bool bound_resources = BindResources(pipeline);
     if (pass_learn_key) native_image_capture = nullptr;
     if (!bound_resources) {
+        if (pass_learn_key) NativePassLearnSkipped(0);
         return;
     }
     if (is_indexed && native_visual_latch.material_verified) CompleteNativeVisualPlans(pipeline);
@@ -1718,6 +1726,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline,bool is_indexed,u32
     if (cycles) g_draw_cycles.Mark(9);
     scheduler.BeginRendering(state);
     if (cycles) g_draw_cycles.Mark(10);
+    if (pass_learn_key && attachment_feedback_loop) NativePassLearnSkipped(1);
     if (pass_learn_key && !attachment_feedback_loop) {
         native_image_capture = &pass_capture;
         // ISS_LEARN_STATS=1 (diagnosis): the cost of building templates, every 4096 learns.

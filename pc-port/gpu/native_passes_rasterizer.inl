@@ -823,6 +823,19 @@ static bool TemplateGate() {
     return enabled;
 }
 static std::atomic<u64> g_learn_gated{};
+// ISS_NATIVE_PASSES_GATE_DIAG=1: the ids gated most, with their posts (NATIVE_PASSES_GATED).
+static bool GateDiag() {
+    static const bool on = [] {
+        const char* p = std::getenv("ISS_NATIVE_PASSES_GATE_DIAG");
+        return p && p[0] == '1';
+    }();
+    return on;
+}
+struct GateDiagEntry {
+    u64 gated{}, posts{};
+};
+static std::mutex g_gate_diag_mutex;
+static std::unordered_map<u64, GateDiagEntry> g_gate_diag;
 static np::DrawResult LearnGate(u64 id) {
     if (!TemplateGate()) return np::NeedLearn; // the lanes dedup by render state key
     static std::mutex mutex;
@@ -833,7 +846,13 @@ static np::DrawResult LearnGate(u64 id) {
     std::scoped_lock lock{mutex};
     if (posted_at.size() > 262144) posted_at.clear();
     auto& at = posted_at[id];
-    if (at && now - at < 250) {
+    const bool gated = at && now - at < 250;
+    if (GateDiag()) {
+        std::scoped_lock diag{g_gate_diag_mutex};
+        auto& e = g_gate_diag[id];
+        ++(gated ? e.gated : e.posts);
+    }
+    if (gated) {
         g_learn_gated.fetch_add(1, std::memory_order_relaxed);
         return np::NoRecord;
     }
@@ -1363,6 +1382,39 @@ static void Report() {
                  GuardDepth() ? "on" : "off", AllowedClasses(),
                  (unsigned long long)g_class_left[1].load(), (unsigned long long)g_class_left[2].load(),
                  (unsigned long long)g_class_left[4].load());
+    if (GateDiag()) {
+        std::vector<std::pair<u64, u64>> top;
+        u64 ids = 0;
+        {
+            std::scoped_lock diag{g_gate_diag_mutex};
+            ids = g_gate_diag.size();
+            for (const auto& [id, e] : g_gate_diag) top.emplace_back(e.gated, id);
+        }
+        std::sort(top.rbegin(), top.rend());
+        std::string text;
+        auto& tables = NativeMaterial::State();
+        for (size_t i = 0; i < std::min<size_t>(top.size(), 12); ++i) {
+            const u64 id = top[i].second;
+            bool shape = false;
+            {
+                std::shared_lock lock{tables.mutex};
+                shape = tables.shapes.contains(id);
+            }
+            u64 posts = 0;
+            {
+                std::scoped_lock diag{g_gate_diag_mutex};
+                posts = g_gate_diag[id].posts;
+            }
+            char item[96];
+            std::snprintf(item, sizeof(item), " %llx:gated=%llu,posts=%llu,shape=%d,unlearnable=%d",
+                          (unsigned long long)id, (unsigned long long)top[i].first,
+                          (unsigned long long)posts, int(shape), int(IsUnlearnable(id)));
+            text += item;
+        }
+        std::fprintf(stderr, "NATIVE_PASSES_GATED ids=%llu learn_skipped[unbound=%llu feedback=%llu] top[%s ]\n",
+                     (unsigned long long)ids, (unsigned long long)g_learn_skipped[0].load(),
+                     (unsigned long long)g_learn_skipped[1].load(), text.c_str());
+    }
     {
         std::string text;
         for (u32 c = 1; c < 8; ++c) {
