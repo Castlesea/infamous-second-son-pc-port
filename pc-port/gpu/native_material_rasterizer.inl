@@ -237,6 +237,8 @@ struct Rasterizer::NativeMaterialTemplate {
     mutable std::atomic<u32> last_used{};
     u64 key{};
     bool has_samplers{};
+    /// Learned in an attachment feedback loop (FeedbackNative): a texture is its own color target.
+    bool feedback{};
 };
 
 namespace NativeMaterial {
@@ -349,8 +351,11 @@ static bool TexturesValid(VideoCore::TextureCache& cache, const T& t, bool& stal
                 return false;
             }
         }
-        // A target of this draw read as a texture (feedback) takes the full path.
-        if (image.binding.is_target || image.binding.needs_rebind) return false;
+        // A target of this draw read as a texture (feedback) takes the full path, unless the
+        // template was learned so (FeedbackNative: NativePassExecute checks the rest).
+        if ((image.binding.is_target && !(cap.feedback && FeedbackNative())) ||
+            image.binding.needs_rebind)
+            return false;
         // Contents the guest (or the GPU through the buffer cache) changed since the last upload,
         // or a range no longer tracked (guest writes there would go unseen): the full path
         // (FindTexture -> UpdateImage) refreshes it first. The pause menu streams its tiles in.
@@ -506,11 +511,19 @@ void Rasterizer::NativeMaterialLearn(u64 state_key, const GraphicsPipeline* pipe
     const auto reject = [&] { ++c.rejected; };
     if (DrawRegs().clipper_control.user_clip_plane_enable != 0 && !native_material_allow_clip)
         return reject();
-    for (const auto& cap : *caps)
+    bool feedback = false;
+    for (const auto& cap : *caps) {
+        // A fed back color target (FeedbackNative) is the only texture that need not be plain.
+        if (cap.id && cap.feedback && FeedbackNative() && attachment_feedback_loop) {
+            feedback = true;
+            continue;
+        }
         if (cap.id && !cap.plain) return reject();
+    }
 
     auto t = std::make_shared<Template>();
     t->pipeline = pipeline;
+    t->feedback = feedback;
     // The writes BindResources made, stage by stage: buffers, textures, samplers.
     const auto stages = pipeline->GetStages();
     u32 write = 0, binding = 0, num_images = 0, num_image_infos = 0;

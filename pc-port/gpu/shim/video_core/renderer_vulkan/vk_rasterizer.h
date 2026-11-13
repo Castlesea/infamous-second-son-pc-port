@@ -382,6 +382,8 @@ public:
         VideoCore::SubresourceRange range{};
         u32 generation{};
         bool plain{}; ///< sampled only: not a target, not storage
+        /// Sampled color target of the draw, in the feedback loop layout (ISS_NATIVE_PASSES_FEEDBACK).
+        bool feedback{};
     };
     std::vector<NativeImageCapture>* native_image_capture{};
     struct NativeMaterialTemplate;

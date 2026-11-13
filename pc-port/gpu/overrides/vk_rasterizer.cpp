@@ -137,6 +137,26 @@ static std::atomic<u64> g_learn_skipped[2]{};
 static void NativePassLearnSkipped(int why) {
     g_learn_skipped[why].fetch_add(1, std::memory_order_relaxed);
 }
+// Draws the command processor recorded itself (DrawRecord), and those of them in an attachment
+// feedback loop (reported with NATIVE_PASSES_GATED).
+static std::atomic<u64> g_cp_draws{}, g_cp_feedback_draws{};
+
+// ISS_NATIVE_PASSES_FEEDBACK=1 (off by default; 2026-11-13): draws that sample their own color
+// target (an attachment feedback loop: ~43% of the draws the command processor still records in
+// the city, 73 a frame) are learned and recorded natively too, as the command processor draws
+// them: the target in the same layout both as attachment and texture (the feedback loop layout,
+// or eGeneral where the driver lacks VK_EXT_attachment_feedback_loop_dynamic_state, as AMD's
+// does), the feedback loop dynamic state on where it exists. Only a segment whose templates all have it, whose fed back textures are its
+// own color targets (not another image over their memory, not depth) and whose layouts match
+// at execution (the drift check) is drawn natively; anything else goes to the command processor.
+// Native feedback segments without these layouts hung the GPU on 2026-10-16/17.
+static bool FeedbackNative() {
+    static const bool on = [] {
+        const char* p = std::getenv("ISS_NATIVE_PASSES_FEEDBACK");
+        return p && p[0] == '1';
+    }();
+    return on;
+}
 
 // ISS_DLSS_PROBE=1 (D0, iss_dlss.h): at the game's T2x resolve, log the DLSS inputs this frame's
 // draws gave and the cached images at those addresses. Rendering is unchanged.
@@ -1726,8 +1746,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline,bool is_indexed,u32
     if (cycles) g_draw_cycles.Mark(9);
     scheduler.BeginRendering(state);
     if (cycles) g_draw_cycles.Mark(10);
-    if (pass_learn_key && attachment_feedback_loop) NativePassLearnSkipped(1);
-    if (pass_learn_key && !attachment_feedback_loop) {
+    const bool learn_feedback_ok = !attachment_feedback_loop || FeedbackNative();
+    if (pass_learn_key && !learn_feedback_ok) NativePassLearnSkipped(1);
+    g_cp_draws.fetch_add(1, std::memory_order_relaxed);
+    if (attachment_feedback_loop) g_cp_feedback_draws.fetch_add(1, std::memory_order_relaxed);
+    if (pass_learn_key && learn_feedback_ok) {
         native_image_capture = &pass_capture;
         // ISS_LEARN_STATS=1 (diagnosis): the cost of building templates, every 4096 learns.
         static const bool learn_stats = [] {
@@ -4838,6 +4861,10 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                     .range = desc.view_info.range,
                     .generation = texture_cache.ImageGeneration(image_id),
                     .plain = !is_storage && !binding.force_general && !binding.is_target,
+                    // In the layout the command processor gave it above: the feedback loop
+                    // layout, or eGeneral without VK_EXT_attachment_feedback_loop_* (AMD).
+                    .feedback = !is_storage && !binding.force_general && binding.is_target &&
+                                !image.info.props.is_depth,
                 });
             }
         }

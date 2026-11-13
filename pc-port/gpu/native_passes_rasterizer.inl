@@ -1112,6 +1112,9 @@ static np::DrawResult Record(np::Segment& s, void* regs_ptr, u64 key, const u32*
             scratch_generation = s.generation;
         }
         DrawDynamicState(regs, *g.instance, *pipeline, *scratch);
+        // A template learned in a feedback loop draws with it (FeedbackNative), as the command
+        // processor's UpdateColorBlendingState does.
+        if (t->feedback) scratch->SetAttachmentFeedbackLoopEnabled(true);
         r.dyn_used |= DynAlways;
         if (regs.depth_control.depth_bounds_enable) r.dyn_used |= DynBounds;
         if (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid())
@@ -1357,6 +1360,7 @@ static bool IsUnlearnable(u64 key) {
 struct CpStats {
     u64 executed{}, draws{}, report{}, learned{}, learn_mismatch{}, learn_failed{}, relearn{},
         inherited_merged{};
+    u64 feedback_segments{}; ///< executed with an attachment feedback loop (FeedbackNative)
     std::array<u64, 13> reject{};
     // ISS_NATIVE_INDIRECT: segments starting at an indexed indirect draw.
     u64 indirect_executed{}, indirect_draws{}, synced_reads{};
@@ -1411,9 +1415,11 @@ static void Report() {
                           (unsigned long long)posts, int(shape), int(IsUnlearnable(id)));
             text += item;
         }
-        std::fprintf(stderr, "NATIVE_PASSES_GATED ids=%llu learn_skipped[unbound=%llu feedback=%llu] top[%s ]\n",
+        std::fprintf(stderr, "NATIVE_PASSES_GATED ids=%llu learn_skipped[unbound=%llu feedback=%llu] cp_draws=%llu cp_feedback_draws=%llu top[%s ]\n",
                      (unsigned long long)ids, (unsigned long long)g_learn_skipped[0].load(),
-                     (unsigned long long)g_learn_skipped[1].load(), text.c_str());
+                     (unsigned long long)g_learn_skipped[1].load(),
+                     (unsigned long long)g_cp_draws.load(), (unsigned long long)g_cp_feedback_draws.load(),
+                     text.c_str());
     }
     {
         std::string text;
@@ -1502,14 +1508,15 @@ static void Report() {
     std::fprintf(stderr,
                  "NATIVE_PASSES_VK engine draws=%llu empty=%llu miss[%s ] | cp executed=%llu "
                  "draws=%llu learned=%llu learn_mismatch=%llu learn_failed=%llu relearn=%llu merged=%llu "
-                 "reject[%s ]\n",
+                 "feedback_segments=%llu reject[%s ]\n",
                  (unsigned long long)e.draws.load(), (unsigned long long)e.empty.load(),
                  misses.c_str(), (unsigned long long)cp_stats.executed,
                  (unsigned long long)cp_stats.draws, (unsigned long long)cp_stats.learned,
                  (unsigned long long)cp_stats.learn_mismatch,
                  (unsigned long long)cp_stats.learn_failed,
                  (unsigned long long)cp_stats.relearn,
-                 (unsigned long long)cp_stats.inherited_merged, rejects.c_str());
+                 (unsigned long long)cp_stats.inherited_merged,
+                 (unsigned long long)cp_stats.feedback_segments, rejects.c_str());
     np::Report();
     NativeMaterialReport();
 }
@@ -1757,6 +1764,9 @@ bool Rasterizer::NativePassExecute(iss::native_passes::Segment& s,
             return reject(RejectTextures);
         }
     }
+    // FeedbackNative: the segment samples its own color targets, drawn as the command processor
+    // draws such draws (set below).
+    bool feedback_ok = false;
     {
         // Survey: a texture of the segment that is another image over an attachment's memory
         // (aliasing), or the attachment itself.
@@ -1836,7 +1846,35 @@ bool Rasterizer::NativePassExecute(iss::native_passes::Segment& s,
                 return reject(RejectTargets);
             }
         }
-        if ((alias_color || alias_depth || same) && GuardFeedback()) {
+        // FeedbackNative: every template learned in a feedback loop (their draws set its dynamic
+        // state), no other image over a target's memory, every fed back texture one of this
+        // segment's color targets and every texture that is an attachment such a texture.
+        bool seg_feedback = false, all_feedback = true;
+        for (const auto& t : r->templates) {
+            seg_feedback |= t->feedback;
+            all_feedback &= t->feedback;
+        }
+        if (seg_feedback) {
+            feedback_ok = FeedbackNative() && all_feedback && !alias_color && !alias_depth;
+            for (const auto* cap : r->images) {
+                if (!feedback_ok) break;
+                bool color_target = false;
+                for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb)
+                    color_target |= cb_descs[cb].first && cb_descs[cb].first == cap->id;
+                const bool attached_vk =
+                    std::find(attached.begin(), attached.end(),
+                              texture_cache.GetImage(cap->id).GetImage()) != attached.end();
+                if ((cap->feedback && !color_target) || (attached_vk && !(cap->feedback && color_target)) ||
+                    (db_desc.first && db_desc.first == cap->id))
+                    feedback_ok = false;
+            }
+            if (!feedback_ok) {
+                g_alias.feedback_left.fetch_add(1, std::memory_order_relaxed);
+                ResetBindings(false);
+                return reject(RejectTargets);
+            }
+        }
+        if ((alias_color || alias_depth || same) && GuardFeedback() && !feedback_ok) {
             g_alias.feedback_left.fetch_add(1, std::memory_order_relaxed);
             ResetBindings(false);
             return reject(RejectTargets);
@@ -1848,11 +1886,18 @@ bool Rasterizer::NativePassExecute(iss::native_passes::Segment& s,
             return reject(RejectTargets);
         }
     }
+    // FeedbackNative: the fed back targets count as bound textures, so BeginRendering sets them
+    // up in the feedback loop layout, as for the command processor's draw (ResetBindings clears
+    // the mark: the targets are in bound_images).
+    if (feedback_ok)
+        for (const auto* cap : r->images)
+            if (cap->feedback) texture_cache.GetImage(cap->id).binding.is_bound = 1u;
     const RenderState render = BeginRendering(pipeline);
-    if (attachment_feedback_loop) {
+    if (attachment_feedback_loop != feedback_ok) {
         ResetBindings(false);
         return reject(RejectTargets);
     }
+    if (feedback_ok) ++c.feedback_segments;
     bool formats_equal = render.num_color_attachments == first.num_colors;
     for (u32 cb = 0; formats_equal && cb < first.num_colors; ++cb) {
         const auto& [image_id, desc] = cb_descs[cb];
