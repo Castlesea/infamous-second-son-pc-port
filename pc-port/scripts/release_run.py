@@ -40,6 +40,7 @@ def main():
     ap.add_argument('--image', type=Path, help='the prepared game image to use instead of the release one')
     ap.add_argument('--cache', type=Path, help='the shader cache (current) to copy instead of the release one')
     ap.add_argument('--visible', action='store_true', help='show the game window (default: hidden)')
+    ap.add_argument('--saves', type=Path, help='the saves folder to copy instead of the release one')
     args = ap.parse_args()
     rel = args.release.resolve()
     work = args.work.resolve()
@@ -48,7 +49,7 @@ def main():
     ini = dict(line.split('=', 1) for line in (rel / 'user/launcher.ini').read_text(encoding='utf-8').splitlines() if '=' in line)
     bin_dir = (args.bin or rel / 'bin').resolve()
     # Copies: the release folder is never written.
-    shutil.copytree(rel / 'user/saves', work / 'saves')
+    shutil.copytree(args.saves or rel / 'user/saves', work / 'saves')
     shutil.copytree(args.cache or rel / 'user/shader-cache/current', work / 'cache')
     (work / 'cache/.unverified').unlink(missing_ok=True)
     (work / 'logs').mkdir(parents=True)
