@@ -209,6 +209,23 @@ int32_t GUEST_ABI memory_allocate_direct(int64_t start, int64_t end, uint64_t le
     return 0;
 }
 
+// A direct mapping the game asked for and did not get, with the system's commit state: the
+// game may answer out-of-memory by closing itself cleanly (2026-10-19, unexplained close after
+// loading a save), so it is always logged.
+static void map_failed(const char *what, int64_t physical, uint64_t length, DWORD error) {
+    MEMORYSTATUSEX status;
+    memset(&status, 0, sizeof(status));
+    status.dwLength = sizeof(status);
+    GlobalMemoryStatusEx(&status);
+    fprintf(stderr, "MEMORY_MAP_FAILED %s: physical=0x%llx bytes=%llu error=%lu commit_free=%llu MB "
+            "commit_limit=%llu MB ram_free=%llu MB\n", what, (unsigned long long)physical,
+            (unsigned long long)length, (unsigned long)error,
+            (unsigned long long)(status.ullAvailPageFile >> 20),
+            (unsigned long long)(status.ullTotalPageFile >> 20),
+            (unsigned long long)(status.ullAvailPhys >> 20));
+    fflush(stderr);
+}
+
 int32_t GUEST_ABI memory_map_direct(void **address, uint64_t length, int32_t prot,
                                    int32_t flags, int64_t physical, uint64_t alignment) {
     // Unknown modes remain explicit errors. Fixed address bit 0x10 is supported;
@@ -246,16 +263,34 @@ int32_t GUEST_ABI memory_map_direct(void **address, uint64_t length, int32_t pro
             view=MapViewOfFileEx(backing,FILE_MAP_ALL_ACCESS,(DWORD)(offset>>32),(DWORD)offset,(SIZE_T)span,(void *)base);
         }
     }
-    if (!view) { ReleaseSRWLockExclusive(&memory_lock); return ERR_NOMEM; }
+    if (!view) {
+        map_failed("no address range for the view", physical, length, GetLastError());
+        ReleaseSRWLockExclusive(&memory_lock); return ERR_NOMEM;
+    }
     // SEC_RESERVE makes backing lazy. Committing a section range commits shared
     // storage, so all views of that physical range observe writes without copying.
-    if (!VirtualAlloc(view, (SIZE_T)span, MEM_COMMIT, PAGE_READWRITE)) {
+    // Windows refuses a commit when RAM plus the page file are used up (1455) or briefly
+    // short of resources (1450): retried for up to 5 s (as HayatoG/iss_pc's guest pool does)
+    // before the game gets out-of-memory, which it may answer by closing itself.
+    BOOL committed = FALSE;
+    DWORD commit_error = 0;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        if ((committed = VirtualAlloc(view, (SIZE_T)span, MEM_COMMIT, PAGE_READWRITE) != NULL)) break;
+        commit_error = GetLastError();
+        if (commit_error != ERROR_COMMITMENT_LIMIT && commit_error != ERROR_NO_SYSTEM_RESOURCES) break;
+        if (attempt == 0) map_failed("commit refused, retrying", physical, length, commit_error);
+        Sleep(50);
+    }
+    if (!committed) {
+        map_failed("commit failed", physical, length, commit_error);
         UnmapViewOfFile(view); ReleaseSRWLockExclusive(&memory_lock); return ERR_NOMEM;
     }
+    if (commit_error) map_failed("commit succeeded after retrying", physical, length, commit_error);
     DWORD old;
     DWORD mode = (prot & 2) ? PAGE_READWRITE : (prot & 1) ? PAGE_READONLY : PAGE_NOACCESS;
     if (!VirtualProtect(view, (SIZE_T)span, PAGE_NOACCESS, &old) ||
         !VirtualProtect((unsigned char *)view + delta, (SIZE_T)length, mode, &old)) {
+        map_failed("protect failed", physical, length, GetLastError());
         UnmapViewOfFile(view); ReleaseSRWLockExclusive(&memory_lock); return ERR_NOMEM;
     }
     *address = (unsigned char *)view + delta;

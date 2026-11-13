@@ -49,9 +49,17 @@ def read_pack(path):
 
 
 def read_dir(path):
+    # A cache's blobs are .key2/.meta2/.spv2 since the recompiler fixes of 2026-11-13 (gpu/overrides/
+    # cache_storage.cpp GetBlobFileExtension); the .key/.meta/.spv files next to them are an older
+    # generation, so a cache that has the new ones is read without them. The library keeps the
+    # old names.
     files = {}
-    for f in path.iterdir():
-        if f.suffix in ('.key', '.meta', '.spv') and f.is_file() and not f.is_symlink():
+    entries = [f for f in path.iterdir() if f.is_file() and not f.is_symlink()]
+    current = any(f.suffix in ('.key2', '.meta2', '.spv2') for f in entries)
+    for f in entries:
+        if f.suffix in ('.key2', '.meta2', '.spv2'):
+            files[f.stem + f.suffix[:-1]] = f.read_bytes()
+        elif f.suffix in ('.key', '.meta', '.spv') and not current:
             files[f.name] = f.read_bytes()
     return files
 

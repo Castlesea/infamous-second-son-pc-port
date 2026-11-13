@@ -60,7 +60,10 @@ void Prefetch(const std::filesystem::path& folder) {
     std::vector<std::filesystem::path> paths;
     std::error_code ec;
     for (const auto& entry : std::filesystem::directory_iterator{folder, ec}) {
-        if (entry.is_regular_file(ec)) paths.push_back(entry.path());
+        // .spv, .meta, .key: an older cache generation (GetBlobFileExtension), never read again.
+        const auto ext = entry.path().extension();
+        if (entry.is_regular_file(ec) && ext != ".spv" && ext != ".meta" && ext != ".key")
+            paths.push_back(entry.path());
     }
     if (paths.empty()) return;
     const u32 threads = std::clamp<u32>(std::thread::hardware_concurrency(), 4U, 24U);
@@ -116,16 +119,24 @@ void ProcessIO(const std::stop_token& stoken) {
     }
 }
 
+// The blobs' extensions carry the recompiler's code generation: a translation fix starts the
+// cache again, as a first start does (the shipped recipes, read from the library and not from
+// here, stay valid and make the SPIR-V again from the game files). Generation 1 (.meta, .spv,
+// .key): until 2026-11-13. Generation 2: S_WQM_B64, the clamped rcp/rsq/log forms and the exec
+// scope after an empty one (scalar_alu.cpp, vector_alu.cpp, control_flow_graph.cpp).
+// Renaming only the SPIR-V is not enough: the stages known from the old metadata alone were made
+// again from it at load, wrong (the player missing, readbacks 40 ms a frame, 48 FPS against 112,
+// 2026-11-13). The old files are left in place and not read (Prefetch).
 constexpr std::string GetBlobFileExtension(BlobType type) {
     switch (type) {
     case BlobType::ShaderMeta: {
-        return "meta";
+        return "meta2";
     }
     case BlobType::ShaderBinary: {
-        return "spv";
+        return "spv2";
     }
     case BlobType::PipelineKey: {
-        return "key";
+        return "key2";
     }
     case BlobType::ShaderProfile: {
         return "bin";

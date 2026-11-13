@@ -1614,19 +1614,19 @@ void TextureCache::UntrackImageTail(ImageId image_id) {
 }
 
 void TextureCache::GarbageCollectImages() {
-    static std::atomic<u64> spared{}, deleted{};
+    static std::atomic<u64> spared{}, deleted{}, skipped{};
     static const Headroom headroom =
         instance.CanReportMemoryUsage() ? ParseHeadroom() : Headroom{};
     static u64 heap_budget = 0;
     if (gc_tick % 600 == 0) {
         std::scoped_lock gc_lock{g_gc.mutex};
         std::fprintf(stderr,
-                     "TEXTURE_GC spared=%llu deleted=%llu streak_images=%llu used=%llu MB trigger=%llu MB"
+                     "TEXTURE_GC spared=%llu deleted=%llu skipped=%llu streak_images=%llu used=%llu MB trigger=%llu MB"
                      " pressure=%llu MB critical=%llu MB heap_budget=%llu MB textures=%llu MB images=%llu"
                      " gc_deleted=%llu MB recreated=%llu (%llu MB) ticks[trigger=%llu pressured=%llu"
                      " critical=%llu]\n",
                      (unsigned long long)spared.load(), (unsigned long long)deleted.load(),
-                     (unsigned long long)tex_streak_images.load(),
+                     (unsigned long long)skipped.load(), (unsigned long long)tex_streak_images.load(),
                      (unsigned long long)(total_used_memory >> 20),
                      (unsigned long long)(trigger_gc_memory >> 20),
                      (unsigned long long)(pressure_gc_memory >> 20),
@@ -1703,9 +1703,15 @@ void TextureCache::GarbageCollectImages() {
         const char* p = std::getenv("ISS_GC_RECENT_USE");
         return !p || p[0] != '0';
     }();
+    // A pass stops after looking at 256 images (HayatoG/iss_pc renderer v2, 2026-10-22).
+    u32 visited = 0;
     const auto clean_up = [&](ImageId image_id) {
         if (num_deletions == 0) {
             return true;
+        }
+        if (!slot_images.is_allocated(image_id) ||
+            False(slot_images[image_id].flags & ImageFlagBits::Registered)) {
+            return false;
         }
         if (recent_use && !aggresive && gc_tick >= ticks_to_destroy &&
             ticks_to_destroy < gc_scheduler_ticks.size() && slot_images.is_allocated(image_id)) {
@@ -1719,18 +1725,24 @@ void TextureCache::GarbageCollectImages() {
                 return false;
             }
         }
-        deleted.fetch_add(1, std::memory_order_relaxed);
-        --num_deletions;
+        if (++visited > 256) {
+            return true;
+        }
         auto& image = slot_images[image_id];
         const bool download = image.SafeToDownload();
         const bool tiled = image.info.IsTiled();
-        if (tiled && download) {
-            // This is a workaround for now. We can't handle non-linear image downloads.
+        if ((tiled && download) || (download && !pressured)) {
+            // Tiled: non-linear image downloads are not handled yet; otherwise a download waits
+            // for memory pressure. Either way the image goes to the back of the LRU and costs no
+            // deletion. They used to stay at the front and count as deleted, so the GPU-written
+            // targets (the oldest images) used up every pass's budget and nothing was freed
+            // (fix from HayatoG/iss_pc renderer v2, which took it from bloodborne_pc 0.3).
+            skipped.fetch_add(1, std::memory_order_relaxed);
+            TouchImage(image);
             return false;
         }
-        if (download && !pressured) {
-            return false;
-        }
+        deleted.fetch_add(1, std::memory_order_relaxed);
+        --num_deletions;
         if (download) {
             DownloadImageMemory(image_id);
         }
@@ -1761,6 +1773,7 @@ void TextureCache::GarbageCollectImages() {
     if (total_used_memory >= critical_gc_memory) {
         // If we are still over the critical limit, run an aggressive GC
         configure(true);
+        visited = 0;
         lru_cache.ForEachItemBelow(gc_tick - ticks_to_destroy, clean_up);
     }
 }

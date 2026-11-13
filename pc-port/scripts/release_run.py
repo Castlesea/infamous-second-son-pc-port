@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Runs a release folder's game the way its launcher does (kGameEnvironment of launcher.cpp plus
-the session's settings), on COPIES of its saves and shader cache, with the window hidden
-(Claude, 2026-10-20). Nothing of the release folder is written.
+the session's settings), on COPIES of its saves and shader cache, with the window hidden unless
+--visible (Claude, 2026-10-20). Nothing of the release folder is written.
 
 python scripts/release_run.py <release dir> <work dir> [--bin DIR] [--seconds 300] [--pad run|none]
-                               [--set K=V ...]
+                               [--set K=V ...] [--visible]
 
 Results: the run's logs in <work dir>/logs, the exit code, the frames summary (auto_porte's)."""
 import argparse
@@ -39,6 +39,7 @@ def main():
     ap.add_argument('--set', action='append', default=[])
     ap.add_argument('--image', type=Path, help='the prepared game image to use instead of the release one')
     ap.add_argument('--cache', type=Path, help='the shader cache (current) to copy instead of the release one')
+    ap.add_argument('--visible', action='store_true', help='show the game window (default: hidden)')
     args = ap.parse_args()
     rel = args.release.resolve()
     work = args.work.resolve()
@@ -59,7 +60,7 @@ def main():
         ISS_PIPELINE_CACHE_ROOT=str(work / 'cache'), ISS_STOP_FILE=str(work / 'logs/stop.request'),
         ISS_FULLSCREEN='0', BB_PRESENT_MODE=ini.get('vsync', 'Immediate'), BB_FPS_LIMIT=str(limit),
         BB_FSR1=ini.get('fsr', '0'), ISS_ASYNC_SKIP_DRAWS=ini.get('shader_mode', '0'),
-        ISS_GPU_BLACKBOX=ini.get('blackbox', '0'), ISS_HYBRID_BENCH_HIDDEN='1',
+        ISS_GPU_BLACKBOX=ini.get('blackbox', '0'), ISS_HYBRID_BENCH_HIDDEN='0' if args.visible else '1',
         ISS_PAD_SCRIPT=args.pad, ISS_PAD_SCRIPT_DELAY='50', ISS_PAD_REAL='0',
         SHADPS4_FRAME_CSV=str(work / 'logs/frames.csv'))
     if limit:
