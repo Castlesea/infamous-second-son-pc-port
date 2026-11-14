@@ -31,6 +31,17 @@
 #include <queue>
 #include <utility>
 
+// ISS_SHADER_FIXES=1 (off by default): the recompiler fixes of 2026-11-13 (S_WQM_B64, clamped
+// rcp/rsq/log, exec scope after an empty one) and cache generation 2 (GetBlobFileExtension).
+// Off until recipes made with them ship: on, every player's cache starts from nothing.
+bool IssShaderFixes() {
+    static const bool on = [] {
+        const char* v = std::getenv("ISS_SHADER_FIXES");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+
 namespace {
 
 Storage::CacheWriteQueue write_queue;
@@ -60,10 +71,11 @@ void Prefetch(const std::filesystem::path& folder) {
     std::vector<std::filesystem::path> paths;
     std::error_code ec;
     for (const auto& entry : std::filesystem::directory_iterator{folder, ec}) {
-        // .spv, .meta, .key: an older cache generation (GetBlobFileExtension), never read again.
-        const auto ext = entry.path().extension();
-        if (entry.is_regular_file(ec) && ext != ".spv" && ext != ".meta" && ext != ".key")
-            paths.push_back(entry.path());
+        // The blobs of the other cache generation (GetBlobFileExtension) are not read.
+        const auto ext = entry.path().extension().string();
+        const bool other = IssShaderFixes() ? (ext == ".spv" || ext == ".meta" || ext == ".key")
+                                            : (ext == ".spv2" || ext == ".meta2" || ext == ".key2");
+        if (entry.is_regular_file(ec) && !other) paths.push_back(entry.path());
     }
     if (paths.empty()) return;
     const u32 threads = std::clamp<u32>(std::thread::hardware_concurrency(), 4U, 24U);
@@ -122,21 +134,25 @@ void ProcessIO(const std::stop_token& stoken) {
 // The blobs' extensions carry the recompiler's code generation: a translation fix starts the
 // cache again, as a first start does (the shipped recipes, read from the library and not from
 // here, stay valid and make the SPIR-V again from the game files). Generation 1 (.meta, .spv,
-// .key): until 2026-11-13. Generation 2: S_WQM_B64, the clamped rcp/rsq/log forms and the exec
-// scope after an empty one (scalar_alu.cpp, vector_alu.cpp, control_flow_graph.cpp).
+// .key): the recompiler without the fixes of 2026-11-13, the default, so an update keeps every
+// player's cache. Generation 2 (.meta2, .spv2, .key2) with ISS_SHADER_FIXES=1: S_WQM_B64, the
+// clamped rcp/rsq/log forms and the exec scope after an empty one (scalar_alu.cpp,
+// vector_alu.cpp, control_flow_graph.cpp); it starts from nothing (a first session of in-game
+// compiles until recipes made with the fixes ship).
 // Renaming only the SPIR-V is not enough: the stages known from the old metadata alone were made
 // again from it at load, wrong (the player missing, readbacks 40 ms a frame, 48 FPS against 112,
-// 2026-11-13). The old files are left in place and not read (Prefetch).
-constexpr std::string GetBlobFileExtension(BlobType type) {
+// 2026-11-13). The other generation's files are left in place and not read (Prefetch).
+std::string GetBlobFileExtension(BlobType type) {
+    const bool fixes = IssShaderFixes();
     switch (type) {
     case BlobType::ShaderMeta: {
-        return "meta2";
+        return fixes ? "meta2" : "meta";
     }
     case BlobType::ShaderBinary: {
-        return "spv2";
+        return fixes ? "spv2" : "spv";
     }
     case BlobType::PipelineKey: {
-        return "key2";
+        return fixes ? "key2" : "key";
     }
     case BlobType::ShaderProfile: {
         return "bin";

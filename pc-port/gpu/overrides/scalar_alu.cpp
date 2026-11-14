@@ -4,6 +4,8 @@
 #include <magic_enum/magic_enum.hpp>
 #include <cstdlib>
 #include "common/assert.h"
+// gpu/overrides/cache_storage.cpp: ISS_SHADER_FIXES=1 (the recompiler fixes of 2026-11-13).
+bool IssShaderFixes();
 #include "shader_recompiler/frontend/translate/translate.h"
 
 namespace Shader::Gcn {
@@ -110,7 +112,7 @@ void Translator::EmitScalarAlu(const GcnInst& inst) {
             // skipped its normal map; alpha-tested foliage lost the neighbours of its texture LOD).
             static const bool wqm = [] {
                 const char* v = std::getenv("ISS_FIX_WQM");
-                return !v || v[0] != '0';
+                return IssShaderFixes() && (!v || v[0] != '0');
             }();
             if (!wqm || (inst.dst[0].field == OperandField::ExecLo &&
                          inst.src[0].field == OperandField::ExecLo)) {

@@ -48,18 +48,19 @@ def read_pack(path):
     return files, profile
 
 
-def read_dir(path):
-    # A cache's blobs are .key2/.meta2/.spv2 since the recompiler fixes of 2026-11-13 (gpu/overrides/
-    # cache_storage.cpp GetBlobFileExtension); the .key/.meta/.spv files next to them are an older
-    # generation, so a cache that has the new ones is read without them. The library keeps the
-    # old names.
+def read_dir(path, generation=0):
+    # A cache's blobs are .key2/.meta2/.spv2 with ISS_SHADER_FIXES=1 (generation 2, gpu/overrides/
+    # cache_storage.cpp GetBlobFileExtension) and .key/.meta/.spv without (generation 1). A cache
+    # can hold both; generation 0 (default) reads generation 2 when present, else 1. The library
+    # keeps the old names.
     files = {}
     entries = [f for f in path.iterdir() if f.is_file() and not f.is_symlink()]
-    current = any(f.suffix in ('.key2', '.meta2', '.spv2') for f in entries)
+    if generation == 0:
+        generation = 2 if any(f.suffix in ('.key2', '.meta2', '.spv2') for f in entries) else 1
     for f in entries:
-        if f.suffix in ('.key2', '.meta2', '.spv2'):
+        if generation == 2 and f.suffix in ('.key2', '.meta2', '.spv2'):
             files[f.stem + f.suffix[:-1]] = f.read_bytes()
-        elif f.suffix in ('.key', '.meta', '.spv') and not current:
+        elif generation == 1 and f.suffix in ('.key', '.meta', '.spv'):
             files[f.name] = f.read_bytes()
     return files
 
@@ -183,6 +184,8 @@ def main():
                    help='cache directory holding profile.bin/.meta/.spv/.key (CUSA00004 folder)')
     p.add_argument('--output', type=Path)
     p.add_argument('--dry-run', action='store_true')
+    p.add_argument('--generation', type=int, default=0, choices=(0, 1, 2),
+                   help='cache generation to read from the lineages (0: the newest present)')
     a = p.parse_args()
 
     base_files, profile = read_pack(a.base)
@@ -196,7 +199,7 @@ def main():
         if not prof.is_file() or prof.read_bytes() != profile:
             skipped.append(str(lineage))
             continue
-        sources.append((str(lineage), read_dir(lineage), False))
+        sources.append((str(lineage), read_dir(lineage, a.generation), False))
 
     for source, files, keep in sources:
         merged.add_lineage(source, files, keep)

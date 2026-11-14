@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include "common/assert.h"
+// gpu/overrides/cache_storage.cpp: ISS_SHADER_FIXES=1 (the recompiler fixes of 2026-11-13).
+bool IssShaderFixes();
 #include "common/logging/log.h"
 #include "shader_recompiler/frontend/control_flow_graph.h"
 #include "shader_recompiler/ir/condition.h"
@@ -198,7 +200,7 @@ void CFG::SplitDivergenceScopes() {
                     // HayatoG/iss_pc's BP03): dropping it ran the next lanes with the wrong exec.
                     static const bool exec_fix = [] {
                         const char* v = std::getenv("ISS_FIX_EXEC_SCOPE");
-                        return !v || v[0] != '0';
+                        return IssShaderFixes() && (!v || v[0] != '0');
                     }();
                     if (exec_fix && is_open_scope(inst)) {
                         curr_begin = static_cast<s32>(index);

@@ -3,6 +3,8 @@
 
 #include <cstdlib>
 #include "shader_recompiler/frontend/opcodes.h"
+// gpu/overrides/cache_storage.cpp: ISS_SHADER_FIXES=1 (the recompiler fixes of 2026-11-13).
+bool IssShaderFixes();
 #include "shader_recompiler/frontend/translate/translate.h"
 #include "shader_recompiler/ir/attribute.h"
 #include "shader_recompiler/profile.h"
@@ -17,7 +19,7 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
     // HayatoG/iss_pc's BP04). An infinity left in reaches later math as NaN.
     static const bool clamp_fix = [] {
         const char* v = std::getenv("ISS_FIX_CLAMP");
-        return !v || v[0] != '0';
+        return IssShaderFixes() && (!v || v[0] != '0');
     }();
     const auto clamp_flt_max = [this, &inst](const IR::F32& result) {
         if (!clamp_fix) return result;

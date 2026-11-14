@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <bit>
 #include <algorithm>
 #include <map>
 #include <set>
@@ -2664,6 +2665,62 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         last_graphics_pipeline = it->second.get();
     }
     if (is_new) {
+        // ISS_NEW_PIPELINE_DIAG=1: what a pipeline compiled in game differs in from one already
+        // made with the same shaders (NEW_PIPELINE_DIFF every 32), to see why moving through the
+        // city still compiles ~60-120 new ones a session (the main hitch while moving, 2026-11-14).
+        static const bool new_diag = [] {
+            const char* p = std::getenv("ISS_NEW_PIPELINE_DIAG");
+            return p && p[0] == '1';
+        }();
+        if (new_diag) {
+            static u64 total = 0, new_shaders = 0, fields[12] = {};
+            static const char* const names[12] = {"vertex_formats", "patch", "num_colors",
+                                                  "color_buffers", "blend", "write_masks",
+                                                  "cb_shader_mask", "logic_op", "samples",
+                                                  "mrt_mask", "depth_fmt", "raster"};
+            ++total;
+            const GraphicsPipelineKey* closest = nullptr;
+            u32 closest_diffs = ~0u;
+            u32 closest_mask = 0;
+            for (const auto& [k, p] : graphics_pipelines) {
+                if (&k == &it->first || k.stage_hashes != graphics_key.stage_hashes) continue;
+                const auto& a = graphics_key;
+                u32 mask = 0;
+                mask |= (a.vertex_buffer_formats != k.vertex_buffer_formats) << 0;
+                mask |= (a.patch_control_points != k.patch_control_points) << 1;
+                mask |= (a.num_color_attachments != k.num_color_attachments) << 2;
+                mask |= (std::memcmp(&a.color_buffers, &k.color_buffers, sizeof(a.color_buffers)) != 0) << 3;
+                mask |= (std::memcmp(&a.blend_controls, &k.blend_controls, sizeof(a.blend_controls)) != 0) << 4;
+                mask |= (a.write_masks != k.write_masks) << 5;
+                mask |= (std::memcmp(&a.cb_shader_mask, &k.cb_shader_mask, sizeof(a.cb_shader_mask)) != 0) << 6;
+                mask |= (a.logic_op != k.logic_op) << 7;
+                mask |= (a.num_samples != k.num_samples || a.depth_samples != k.depth_samples ||
+                         a.color_samples != k.color_samples) << 8;
+                mask |= (a.mrt_mask != k.mrt_mask) << 9;
+                mask |= (a.z_format != k.z_format || a.stencil_format != k.stencil_format ||
+                         a.depth_clamp_enable != k.depth_clamp_enable) << 10;
+                mask |= (a.prim_type != k.prim_type || a.polygon_mode != k.polygon_mode ||
+                         a.clip_space != k.clip_space || a.provoking_vtx_last != k.provoking_vtx_last ||
+                         a.depth_clip_enable != k.depth_clip_enable) << 11;
+                const u32 diffs = std::popcount(mask);
+                if (diffs < closest_diffs) {
+                    closest_diffs = diffs;
+                    closest_mask = mask;
+                    closest = &k;
+                }
+            }
+            if (!closest) {
+                ++new_shaders;
+            } else {
+                for (u32 f = 0; f < 12; ++f) fields[f] += (closest_mask >> f) & 1;
+            }
+            if (total % 32 == 0) {
+                std::string text;
+                for (u32 f = 0; f < 12; ++f) text += fmt::format(" {}={}", names[f], fields[f]);
+                std::fprintf(stderr, "NEW_PIPELINE_DIFF total=%llu new_shaders=%llu same_shaders_fields[%s ]\n",
+                             (unsigned long long)total, (unsigned long long)new_shaders, text.c_str());
+            }
+        }
         const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(graphics_key);
         LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x}", pipeline_hash);
         iss::blackbox::Event(iss::blackbox::Compile, "compila pipeline grafico %llx",
