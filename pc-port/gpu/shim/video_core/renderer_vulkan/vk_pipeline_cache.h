@@ -4,6 +4,7 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <filesystem>
 #include <mutex>
 #include <memory>
@@ -263,6 +264,9 @@ public:
     /// The shader hash of a graphics stage program (what the stage lookup is keyed by), through
     /// the params memo. Command processor thread only.
     u64 GraphicsProgramHash(const AmdGpu::ShaderProgram& pgm);
+    /// ISS_PRECOMPILE_JOBS_FILE: compiles the job file's graphics pipelines before the game
+    /// starts, once per job file, driver and renderer build (gpu/precompile_jobs.inl).
+    void PrecompileJobs(const std::function<void(u32 done, u32 total)>& progress);
 
 private:
     inline static thread_local const iss::g4::FallbackPacket* active_compute_snapshot{};

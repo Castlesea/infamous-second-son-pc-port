@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <bit>
+#include <fstream>
 #include <algorithm>
 #include <map>
 #include <set>
@@ -3929,4 +3930,7 @@ std::optional<std::vector<u32>> PipelineCache::GetShaderPatch(u64 hash, Shader::
     file.Read(code);
     return code;
 }
+
+// ISS_PRECOMPILE_JOBS_FILE: first-start pipeline compilation from a job file (HayatoG/iss_pc).
+#include "precompile_jobs.inl"
 } // namespace Vulkan

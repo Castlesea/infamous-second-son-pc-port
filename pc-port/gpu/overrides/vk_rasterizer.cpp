@@ -1437,20 +1437,74 @@ bool SkipUnreadyDraws() {
 // effects) waits for its pipeline. Skipping them when the world spawns showed the raw G-buffer, a
 // flat yellow-green screen. ISS_ASYNC_SKIP_FRAME_CAP=N (off by default) also makes every draw
 // after N skips in a frame wait: with a cold cache the spawn frame then waited ~500 pipelines (6 s).
-bool SkipUnreadyDraw(u32 num_vertices, u32 num_instances) {
+// With ISS_ASYNC_SKIP_DRAWS, two rules from HayatoG/iss_pc (their BP07 and TLG_ASYNC_WAIT_MS,
+// 2026-11-14) keep a skip from showing:
+// ISS_ASYNC_SKIP_WAIT_US=N (default 2000; 0 off), ISS_ASYNC_SKIP_FRAME_WAIT_US=M (default 6000):
+//   a draw first waits up to N us for its pipeline, the waits of one frame adding up to M us at
+//   most: a short compile then costs a few ms instead of a missing object, a long one is skipped.
+// ISS_ASYNC_SKIP_NEW_TARGETS=1 (off): a draw into a target the command processor drew into for
+//   fewer than 8 frames in a row (a pass that just appeared) waits instead. Off by default: only
+//   the command processor's own draws are counted (not the native passes'), so a target drawn
+//   natively every frame looked new and its draws waited.
+extern "C" void IssPreciseSleepUs(unsigned us); // bridge.cpp
+// The first enabled color target of the draw, else its depth target (0: none).
+static u64 DrawTargetAddress(const AmdGpu::Regs& regs) {
+    if (regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Disable)
+        for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb)
+            if (regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb))
+                return regs.color_buffers[cb].Address();
+    return regs.depth_buffer.DepthValid() ? regs.depth_buffer.DepthAddress() : 0;
+}
+bool SkipUnreadyDraw(const Pipeline* pipeline, u32 num_vertices, u32 num_instances, u64 target) {
     if (!SkipUnreadyDraws()) return false;
     if (!AsyncSkipDrawsEnabled()) return true;
     static const u32 frame_cap = [] {
         const char* value = std::getenv("ISS_ASYNC_SKIP_FRAME_CAP");
         return value ? static_cast<u32>(std::atoi(value)) : ~0u;
     }();
+    static const u64 wait_ns = [] {
+        const char* value = std::getenv("ISS_ASYNC_SKIP_WAIT_US");
+        return u64(value ? std::max(0, std::atoi(value)) : 2000) * 1000;
+    }();
+    static const u64 frame_wait_ns = [] {
+        const char* value = std::getenv("ISS_ASYNC_SKIP_FRAME_WAIT_US");
+        return u64(value ? std::max(0, std::atoi(value)) : 6000) * 1000;
+    }();
+    static const bool new_targets = [] {
+        const char* value = std::getenv("ISS_ASYNC_SKIP_NEW_TARGETS");
+        return value && value[0] == '1';
+    }();
     if (num_vertices <= 6 && num_instances <= 1) return false;
     thread_local u64 frame = ~0ull;
     thread_local u32 skips = 0;
+    thread_local u64 waited_ns = 0;
     const u64 now = Common::Perf::GuestFrameCounter().load(std::memory_order_relaxed);
     if (now != frame) {
         frame = now;
         skips = 0;
+        waited_ns = 0;
+    }
+    if (new_targets && target != 0) {
+        struct Streak {
+            u64 last_frame = ~0ull;
+            u32 frames = 0;
+        };
+        thread_local std::unordered_map<u64, Streak> streaks;
+        if (streaks.size() > 65536) streaks.clear();
+        auto& s = streaks[target];
+        if (s.last_frame != now) {
+            s.frames = s.last_frame + 1 == now ? s.frames + 1 : 1;
+            s.last_frame = now;
+        }
+        if (s.frames < 8) return false;
+    }
+    if (pipeline && wait_ns && waited_ns < frame_wait_ns) {
+        const u64 start = Common::Perf::NowNs();
+        const u64 allowance = std::min(wait_ns, frame_wait_ns - waited_ns);
+        while (!pipeline->IsReady() && Common::Perf::NowNs() - start < allowance)
+            IssPreciseSleepUs(100);
+        waited_ns += Common::Perf::NowNs() - start;
+        if (pipeline->IsReady()) return false;
     }
     if (skips >= frame_cap) return false;
     ++skips;
@@ -1649,7 +1703,8 @@ std::size_t Rasterizer::Draw(bool is_indexed, u32 index_offset,
         }
     }
     if (!pipeline->IsReady() &&
-        SkipUnreadyDraw(DrawRegs().num_indices, DrawRegs().num_instances.NumInstances())) {
+        SkipUnreadyDraw(pipeline, DrawRegs().num_indices, DrawRegs().num_instances.NumInstances(),
+                        DrawTargetAddress(DrawRegs()))) {
         // Still compiled by a worker thread, the draw is skipped instead of stalling.
         Common::Perf::Add(Common::Perf::PipelineSkips);
         if (AsyncSkipDrawsEnabled()) pipeline_cache.PrioritizeCompile(pipeline);
@@ -1912,7 +1967,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     // The next fast draw compares with a draw recorded by the full path.
     fast_draw.valid = false;
     // The vertex count is in GPU memory: only the frame cap of SkipUnreadyDraw applies.
-    if ((!pipeline->IsReady() && SkipUnreadyDraw(~0u, ~0u)) ||
+    if ((!pipeline->IsReady() && SkipUnreadyDraw(pipeline, ~0u, ~0u, DrawTargetAddress(DrawRegs()))) ||
         ReadsSkippedWrites(arg_address + offset, u64{stride} * max_count) ||
         (count_address != 0 && ReadsSkippedWrites(count_address, 4))) {
         Common::Perf::Add(Common::Perf::PipelineSkips);

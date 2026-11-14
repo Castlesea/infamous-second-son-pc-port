@@ -7,6 +7,7 @@
 #include <atomic>
 #include <span>
 #include <stdexcept>
+#include <unordered_map>
 #include <vector>
 #include <boost/container/static_vector.hpp>
 #include "common/assert.h"
@@ -88,6 +89,11 @@ struct Info : InfoPersistent {
     /// data of the recipe (a Gcn::FetchShaderData, frontend/fetch_shader.cpp override).
     static inline thread_local const std::vector<std::pair<u32, u32>>* aot_flat_writes{};
     static inline thread_local const void* aot_fetch{};
+    /// ISS_PRECOMPILE_JOBS_FILE (gpu/precompile_jobs.inl, from HayatoG/iss_pc): each stage's
+    /// flattened user data by program hash (what the game's SRT walk gave), and whether guest
+    /// code at an address is in the record being looked up.
+    static inline thread_local const std::unordered_map<u64, std::vector<u32>>* precompile_flats{};
+    static inline thread_local bool (*precompile_code_ok)(const void* address){};
     struct AttributeFlags {
         bool Get(IR::Attribute attrib, u32 comp = 0) const {
             return flags[Index(attrib)] & (1 << comp);
@@ -226,6 +232,12 @@ struct Info : InfoPersistent {
     }
 
     void RefreshFlatBuf() {
+        if (precompile_flats) {
+            const auto it = precompile_flats->find(pgm_hash);
+            if (it != precompile_flats->end()) flattened_ud_buf = it->second;
+            flattened_ud_buf.resize(srt_info.flattened_bufsize_dw);
+            return;
+        }
         if (aot_translation) {
             // Ahead-of-time translation: no game state, every V# reads as null.
             flattened_ud_buf.assign(srt_info.flattened_bufsize_dw, 0);

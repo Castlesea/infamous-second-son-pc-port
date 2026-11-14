@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <stdexcept>
 #include <utility>
 #include "common/assert.h"
 #include "shader_recompiler/frontend/decode.h"
@@ -60,8 +61,17 @@ bool ParseFetchShader(const Shader::Info& info, FetchShaderData& out_fetch_data)
     std::array<VsharpLoad, 104> loads{};
 
     const auto* code = GetFetchShaderCode(info, info.fetch_shader_sgpr_base);
+    // ISS_PRECOMPILE_JOBS_FILE (HayatoG/iss_pc): a record whose fetch shader is not in its own
+    // code fails instead of reading guest memory the game has not mapped yet, and the parse
+    // stays inside it.
+    if (Shader::Info::precompile_code_ok && !Shader::Info::precompile_code_ok(code)) {
+        throw std::runtime_error("precompile: fetch shader outside the record");
+    }
     const u32* ptr = code;
     while (true) {
+        if (Shader::Info::precompile_code_ok && !Shader::Info::precompile_code_ok(ptr)) {
+            throw std::runtime_error("precompile: fetch shader runs past the record");
+        }
         const u32 word0 = *(ptr++);
         const auto encoding = GetInstructionEncoding(word0);
 

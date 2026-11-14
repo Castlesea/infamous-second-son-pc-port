@@ -498,6 +498,18 @@ extern "C" int iss_gpu_initialize(const IssGpuCallbacks *callbacks){
                     Libraries::GnmDriver::RegisterLib(&resolver);Libraries::VideoOut::RegisterLib(&resolver);
                     Libraries::Ajm::RegisterLib(&resolver);
                     Libraries::Videodec::RegisterLib(&resolver);
+                    // ISS_PRECOMPILE_JOBS_FILE: the job file's pipelines compiled before the game
+                    // starts (gpu/precompile_jobs.inl, from HayatoG/iss_pc), the window's title
+                    // showing the progress as for the preload.
+                    if(const char *jobs=std::getenv("ISS_PRECOMPILE_JOBS_FILE");jobs&&*jobs){
+                        if(auto *r=Core::Memory::Instance()->GetRasterizer()){
+                            iss::g_preload_phase.store(2,std::memory_order_relaxed);
+                            r->GetPipelineCache().PrecompileJobs([](u32 done,u32 total){
+                                iss::g_preload_total.store(total,std::memory_order_relaxed);
+                                iss::g_preload_entries.store(done,std::memory_order_relaxed);});
+                            iss::g_preload_phase.store(3,std::memory_order_relaxed);
+                        }
+                    }
                     init_state.store(1,std::memory_order_release);
                 }catch(const std::exception& e){init_error=e.what();init_state.store(-1,std::memory_order_release);}
             });
