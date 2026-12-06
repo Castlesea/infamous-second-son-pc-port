@@ -1,0 +1,64 @@
+name: Bug or crash
+description: The game crashes, stutters, looks wrong or sounds wrong
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before you report:
+        - Try the [newest release](https://github.com/Castlesea/infamous-second-son-pc-port/releases), in a new folder.
+        - Search the [existing issues](https://github.com/Castlesea/infamous-second-son-pc-port/issues?q=is%3Aissue). If yours is there, add your logs to it instead.
+        - If the launcher says your game files are damaged, you need a new dump of your game (see [#77](https://github.com/Castlesea/infamous-second-son-pc-port/issues/77)).
+  - type: input
+    id: version
+    attributes:
+      label: Release
+      description: The name of the zip you downloaded.
+      placeholder: v0.3.0
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What kind of problem is it?
+      options:
+        - Crash or freeze
+        - Low frame rate or stutters
+        - Graphics
+        - Sound
+        - Controls
+        - Launcher
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens, and where in the game?
+      description: One problem per report, please. Say whether it happens every time, and how to get there.
+    validations:
+      required: true
+  - type: dropdown
+    id: game
+    attributes:
+      label: Game
+      options:
+        - Second Son, CUSA00004 (Europe)
+        - Second Son, CUSA00223 (North America)
+        - First Light
+    validations:
+      required: true
+  - type: input
+    id: pc
+    attributes:
+      label: Your PC
+      placeholder: CPU, graphics card and driver version, RAM, Windows version (or Linux and Proton version)
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        In the launcher: Advanced > Open logs folder. Open the newest folder and drag `stdout.log`, `stderr.log` and `frames.csv` here.
+        For a crash or freeze, first turn on "Freeze and crash reports" in the Advanced tab and make it happen again.
+        Please don't attach game files.

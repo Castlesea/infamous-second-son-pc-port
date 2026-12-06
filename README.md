@@ -12,9 +12,32 @@ An experimental native Windows port of the PS4 game *inFAMOUS Second Son*.
 
 > **You need your own copy of the game.** No game files, keys or copyrighted assets are part of this repository or its releases.
 
-## Video showcase
+**[⬇ Download](https://github.com/Castlesea/infamous-second-son-pc-port/releases)** · **[▶ Video showcase](https://youtu.be/V8LJlxHLb_Q)** · **[Report a problem](https://github.com/Castlesea/infamous-second-son-pc-port/issues/new/choose)**
 
-### [▶ Watch the video showcase on YouTube](https://youtu.be/V8LJlxHLb_Q)
+## Quick start
+
+You need Windows 10 or 11 (64-bit), a graphics card with Vulkan 1.3, and your own decrypted copy of the game with its **1.07 update** (CUSA00004 Europe or CUSA00223 North America).
+
+1. Download the zip of the [newest release](https://github.com/Castlesea/infamous-second-son-pc-port/releases) and extract it into a **new folder** you can write to (not Program Files).
+2. Run `inFAMOUS Second Son Launcher.exe` and pick your game folder: the one with `eboot.bin`, `sce_sys` and `sce_module`.
+3. Press PLAY. The first start prepares the game and its shaders, which takes a few minutes, once.
+
+*inFAMOUS First Light* (1.04, CUSA00897 or CUSA00575) also starts from the same launcher. On Intel CPUs it still crashes ([#71](https://github.com/Castlesea/infamous-second-son-pc-port/issues/71)).
+
+**Updating:** extract the new release into a new folder and copy `user\saves` from the old one. Don't copy the shader cache.
+
+**Linux and Steam Deck:** add the launcher to Steam as a non-Steam game and run it with Proton. We only test on Windows.
+
+## Common problems
+
+| Problem | What to do |
+|---|---|
+| The game closes right after the logos | Use the newest release in a new folder: older ones crash on Intel CPUs. If it still happens, add your logs to [#74](https://github.com/Castlesea/infamous-second-son-pc-port/issues/74). |
+| "Your game files are damaged" | Some 1.07 copies have a broken `art\cache\all_shaders.xpps`. Make a new dump of your game ([#77](https://github.com/Castlesea/infamous-second-son-pc-port/issues/77)). |
+| "Unsupported eboot.bin version" | The game folder doesn't have the decrypted 1.07 update. |
+| Stutters in places you visit for the first time | Shaders are still being compiled there. It gets smoother as the cache fills. |
+| Delsin walks on his own | Raise **Stick dead zone** in the launcher's Game tab. |
+| Changing the language | **Language** in the launcher's Game tab. |
 
 ## The idea
 
@@ -36,9 +59,11 @@ What is still translated today is the rest of the GPU command processor; moving 
 - On a 75 Hz display with VSync on, the city holds 75 FPS: frames over 25 ms were cut from ~17 to ~1.4 a minute (10-minute scripted run).
 - Shaders ahead of time: the game's compute shaders are compiled from the player's own game files before the first session ("Preparing shaders (first run only)", about 2 minutes). Graphics pipelines come from shader recipes (pipeline states and hashes, no shader code), rebuilt from the same files.
 - Known open issues:
-  - Late appearance or pop-in of some buildings and map structures.
+  - Pop-in of some buildings and map structures. v0.3.0 keeps high-resolution textures for twice as many city blocks, which reduces it.
   - Shader compiles in areas no cache has seen yet (a new player's first session).
   - Lower frame rate in the densest views (command processor bound).
+  - Sessions over an hour are not tested on v0.3.0; earlier versions could lose frame rate after about 50 minutes ([#66](https://github.com/Castlesea/infamous-second-son-pc-port/issues/66)).
+  - No mouse camera yet ([#9](https://github.com/Castlesea/infamous-second-son-pc-port/issues/9)).
 
 ## Controls
 
@@ -113,18 +138,20 @@ The whole controller is on the keyboard too, while the game window has the focus
 - DLC: your own DLC packages are read in place (costumes, Cole's Legacy).
 - **Display:**
   - window mode and VSync;
-  - frame rate limit: Unlimited, or 30 to 240;
-  - FSR 1 upscaling.
-- **Graphics:**
   - resolution: 16:9 up to 4K, 21:9 (2560x1080, 3440x1440), 24:10 (3840x1600), 32:9 (3840x1080, 5120x1440), or Desktop (your monitor's);
-  - field of view: 90% to 130% of the game's;
+  - frame rate limit: Unlimited, or 30 to 240;
   - HUD width: on screens wider than 16:9 the HUD edges stay in a centred 16:9 or 21:9 area, or go to the full width.
+- **Graphics:**
+  - upscaling: FSR 1 on any graphics card, or DLSS on NVIDIA RTX. DLSS needs NVIDIA's own files, which are not included: put `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`, `sl.pcl.dll` and `nvngx_dlss.dll` from the [Streamline SDK 2.14.16](https://github.com/NVIDIA-RTX/Streamline/releases) (`bin\x64`) into a `dlss` folder;
+  - field of view: 90% to 130% of the game's;
   - GPU memory: Auto reads the game's memory from copies in video memory on NVIDIA (`ISS_UNIFIED_MEMORY=0`) and in place elsewhere. On an RTX 5070 Ti the in-place reads went over PCIe: the tiled lighting shader took 33-50 ms per frame, 22 FPS instead of 117 at 1080p.
 
   Wider than 16:9 keeps the game's vertical view and shows more to the sides (Hor+); the menus and HUD keep their size. See [Ultrawide](#ultrawide).
 - **Game:** the language, from those your edition ships (both run the same `eboot.bin`):
   - CUSA00004 (Europe), 14: English, French, Italian, German, Spanish, Dutch, Portuguese, Russian, Polish and Turkish (text and voices), Danish, Finnish, Norwegian and Swedish (subtitles, English voices);
   - CUSA00223 (North America), 4: English, French, Spanish (Latin America) and Portuguese (Brazil), all with text and voices.
+
+  Also here: the stick dead zone, and **Blur effects**, which turns off depth of field, motion blur or both.
 - **CONTROLS:** the controller layout described above.
 - **Shader cache:** it builds up from session to session. A session that crashes is rolled back, so a bad cache never sticks.
 - **Advanced:** the diagnostics below, and folders (DLC, game, saves, logs) and clearing the shader cache.
@@ -142,6 +169,7 @@ Each session writes `stdout.log`, `stderr.log` and `frames.csv` (the time of eve
 | Freeze and crash reports | `freeze-<n>.txt` when no frame was shown for 3 s (again at 9 s), `crash-threads.txt` on a crash: every thread's name, CPU time and stack (module+offset with the nearest export, `eboot+offset` in game code) | none until a freeze or a crash |
 
 For a bug report: turn on *Freeze and crash reports*, play until it happens, and attach the session's folder (Open logs folder). Frames in `iss-gpu.dll` are named with `iss-gpu.map` of the same build.
+
 ## Ultrawide
 
 `pc-port/native/ultrawide.cpp` patches the game before it starts (each patched function is checked against the 1.07 eboot first):
@@ -153,7 +181,7 @@ For a bug report: turn on *Freeze and crash reports*, play until it happens, and
 - Above 1080p the game gets 5.5 GiB of direct memory instead of 4.5 (`ISS_DIRECT_MEMORY_MB`): its main heap, where the render targets live too, ran out at 5120x1440.
 - Cutscenes are rendered by the engine at the full width, without black bars. Full-screen UI backdrops made for 16:9 (the title screen's black background, the opening text) cover only the centre.
 
-The launcher sets all three from **SETTINGS > GRAPHICS**. The window keeps the picture's aspect; in fullscreen on a monitor of the same aspect the picture fills it.
+The launcher sets all three from **SETTINGS > DISPLAY** and **SETTINGS > GRAPHICS**. The window keeps the picture's aspect; in fullscreen on a monitor of the same aspect the picture fills it.
 
 ## Repository layout
 
@@ -212,6 +240,13 @@ Most behaviour is controlled with `ISS_*` environment variables, set by the laun
 
 - **[Castlesea](https://github.com/Castlesea)**: author and maintainer.
 - **Claude** (Anthropic): AI pair programmer. Engineering, profiling and code across the runtime, the renderer and the launcher.
+- **[EmeraldZhu](https://github.com/EmeraldZhu)**: DLSS, DualSense support, PS4 stereo sound, and NVIDIA crash, controller and fight performance fixes.
+- **[AMV1909](https://github.com/AMV1909)**: languages, the North American editions, spray can and swipes on the stick, pause menu speed.
+- **[hosglial](https://github.com/hosglial)**: First Light, long-session freeze fixes, freeze and crash reports.
+- **[De-Os](https://github.com/De-Os)**: ultrawide and custom resolutions, Steam Controller.
+- **[NotLeaning](https://github.com/NotLeaning)** and **[adryanmasson](https://github.com/adryanmasson)**: Intel CPU support.
+
+Thanks to everyone who reports problems with logs, too.
 
 ## License and credits
 

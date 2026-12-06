@@ -1,0 +1,15 @@
+name: Feature request
+description: Something you would like the port or the launcher to do
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Already there: language, resolution and ultrawide, field of view, FSR 1 and DLSS, blur effects, stick dead zone, controller layout.
+        Already requested: mouse camera ([#9](https://github.com/Castlesea/infamous-second-son-pc-port/issues/9)) and an updater ([#2](https://github.com/Castlesea/infamous-second-son-pc-port/issues/2)). A thumbs up on those helps more than a new request.
+  - type: textarea
+    id: what
+    attributes:
+      label: What would you like, and why?
+    validations:
+      required: true
