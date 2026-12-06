@@ -519,6 +519,17 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage, 
             RegisterShaderBinary(std::vector<u32>(spv), program->info.pgm_hash, perm_idx);
         }
     }
+    // ISS_AOT_RECIPE_VERIFY_REJECT=1 (with ISS_AOT_RECIPE_VERIFY, default off, 2026-12-06): a stage
+    // whose SPIR-V made from the game files differs from the cached one is not loaded, so no
+    // pipeline is created with it. Such a stage is never put in recipes (make_recipes.py keeps
+    // verified stages only); created anyway, an index-collided stage (the .meta of one
+    // specialization over another's SPIR-V) made 56 pipelines fail and the driver close the
+    // verify run of a harvested delta (docs/handoffs/agente-shaders-20261206.md).
+    static const bool verify_reject = [] {
+        const char* value = std::getenv("ISS_AOT_RECIPE_VERIFY_REJECT");
+        return value && value[0] == '1';
+    }();
+    bool reject_mismatched = false;
     if ((recipes && spv.empty()) || (verify && !spv.empty())) {
         const auto variants = RecipeAttribVariants(expected_hash);
         auto made = RegenerateRecipeSpirv(profile, program->info, spec, variants);
@@ -541,6 +552,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage, 
             recipe_verified.push_back(expected_hash);
         } else {
             ++st.mismatched;
+            reject_mismatched = verify_reject;
             if (const char* dir = std::getenv("ISS_AOT_RECIPE_DUMP"); dir && st.mismatched <= 6) {
                 const auto base = std::filesystem::path{dir} /
                                   fmt::format("{}_{:#018x}_{}", stage, program->info.pgm_hash, perm_idx);
@@ -552,7 +564,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage, 
             }
         }
     }
-    if (spv.empty()) {
+    if (spv.empty() || reject_mismatched) {
         return false;
     }
     // ISS_COMPILE_TRACE=1 (diagnosis): each stage's module creation, flushed (see the pipeline
@@ -585,6 +597,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage, 
         g_library_programs.insert(program->info.pgm_hash);
     }
     auto [it_pgm, new_program] = program_cache.try_emplace(program->info.pgm_hash);
+    bool module_of_spv = true; // the module is made from `spv` here (not an earlier stage's)
     if (new_program) {
         { std::vector<u32> salted; module = CompileSPV(iss::shader_salt::Apply(spv, salted), instance.GetDevice()); }
         it_pgm.value() = std::move(program);
@@ -597,6 +610,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage, 
                 return false;
             }
             module = saved[perm_idx].module;
+            module_of_spv = false;
         } else {
             { std::vector<u32> salted; module = CompileSPV(iss::shader_salt::Apply(spv, salted), instance.GetDevice()); }
         }
@@ -605,6 +619,15 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage, 
     // specialization must point to the Program that actually owns this slot.
     spec.info = &it_pgm.value()->info;
     it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx);
+    // ISS_PERM_SPIRV_ALIAS (vk_pipeline_cache.cpp): the hash of the SPIR-V of the module, so a
+    // specialization made in play with the same SPIR-V takes this permutation.
+    static const bool spirv_alias = [] {
+        const char* v = std::getenv("ISS_PERM_SPIRV_ALIAS");
+        return v && v[0] == '1';
+    }();
+    if (spirv_alias && module_of_spv)
+        it_pgm.value()->NoteSpirvHash(perm_idx,
+                                      XXH3_64bits(spv.data(), spv.size() * sizeof(u32)) | 1);
     preload_identity.Remember(expected_hash, std::move(metadata));
     preload_stages.emplace(expected_hash, std::pair{it_pgm.value().get(), perm_idx});
 

@@ -36,11 +36,18 @@ Three steps, each a subcommand:
           from the one a key was verified with), the attribute side tables merged (the release's
           entry kept on a clash, counted).
 
-Shipping blocker (not handled here): new recipes over a cache made with the older recipes crashed
-the game (exit 21, 2026-11-25): a player's cache can hold a played stage at the index a new library
-stage now takes. Before shipping new recipes the launcher must start a fresh cache when the
-library changes (compare <cache>/library-used.txt with the new manifest's sha256). Test the new
-recipes only with a fresh cache.
+Shipping: new recipes over a cache made with the older recipes crashed the game (exit 21,
+2026-11-25): a player's cache can hold a played stage at the index a new library stage now takes.
+Handled since 2026-11-26 by the launcher (launcher/launcher.cpp PrepareCache): when the cache's
+library-used.txt does not name the shipped manifest's sha256, the cache is set aside
+(shader-cache/previous-library) and a fresh one starts. Still test new recipes with a fresh cache.
+
+2026-12-06 (docs/handoffs/agente-shaders-20261206.md): the kn3 cache and every robot run of
+20261206-* ran on the October recipes only (library-used.txt = c8fbb83d...), so --lineage-library
+<release>/shaders/recipes resolves their library stages. Use --base library-v5 (verified recipes-v5
+exist) so the delta's new permutation indexes come after v5's and the union onto recipes-v5 has no
+name clash; --since is optional (without it every key of a lineage the base lacks is taken, e.g.
+kn3's own played pipelines).
 
 Sources are read only; outputs only under out/experimental (as package_shader_merged_library.py).
 """
@@ -119,6 +126,87 @@ def read_lineage_delta(path, since_keys, generation):
     return out, len(keys)
 
 
+def library_index_map(library_files):
+    """identity -> permutation index of every stage (.meta) of the --lineage-library pack."""
+    out = {}
+    for name, meta in library_files.items():
+        if name.endswith('.meta') and len(meta) >= 24:
+            identity, index = struct.unpack_from('<QQ', meta, 8)
+            out[identity] = index
+    return out
+
+
+def drop_unmarked_library_stages(path, files, library_ids, base_files=None):
+    """The rule of the game's preload (vk_pipeline_serialization.cpp, ISS_PRELOAD_KEEP_PLAYED,
+    2026-12-05) applied to a lineage: a cache stage of a program the library also has (a library
+    program) is kept only when its played_<meta ext>_<hash>.bin marker exists. Before that fix the
+    game dropped such stages at every preload and gave the next played permutation the same index,
+    so an older cache holds index-collided stages: the .meta of one specialization over the SPIR-V
+    of another. The game never loads them; harvested, they made 56 pipelines fail with
+    ErrorInitializationFailed (fragment program 0xb94242a8, kn3 perms 233-246) and closed the
+    verify run in the driver (2026-12-06, docs/handoffs/agente-shaders-20261206.md). Keys that use a
+    dropped stage are dropped too.
+    A stage at a library index is left to the library (its files removed, its keys kept). When the
+    cache's SPIR-V there differs from the base's (a stale collided copy: the game loads the
+    library's, but keys of the old sessions were made with the other specialization), the keys
+    that use it are dropped as well: 42 of 42 failures of the second verify run (fragment program
+    0xc9640a36 perms 2-4, 0xb94242a8 233, 0xd17ca861 5 paired with vertex stages made for the
+    stale copy, 2026-12-06 section 7). Returns (files, stats)."""
+    marked = set()
+    for f in path.iterdir():
+        n = f.name
+        if n.startswith('played_') and n.endswith('.bin'):
+            try:
+                marked.add(int(n.rsplit('_', 1)[1][:-4], 16))
+            except ValueError:
+                pass
+    indexes = sorted(set(library_ids.values()))
+    programs = set()
+    for name in files:
+        if name.endswith('.spv') and name.startswith('0x'):
+            programs.add(int(name[2:18], 16))
+    library_programs = {p for p in programs if any(m.hash_combine(p, i) in library_ids for i in indexes)}
+    dropped = set()    # unmarked played stages: their keys go too
+    library_slot = set()  # the cache's copy of a library stage: the key resolves to the library's
+    stale = set()  # library slots whose cache SPIR-V is not the base's: their keys go
+    out = {}
+    for name, data in files.items():
+        if name.endswith('.spv') and name.startswith('0x'):
+            program = int(name[2:18], 16)
+            index = int(name.split('_')[1].split('.')[0])
+            identity = m.hash_combine(program, index)
+            if program not in library_programs:
+                continue
+            if identity in library_ids:
+                library_slot.add(identity)
+                if base_files is not None and base_files.get(name) != data:
+                    stale.add(identity)
+            elif identity not in marked:
+                dropped.add(identity)
+    for name, data in files.items():
+        if name.endswith('.spv') and name.startswith('0x'):
+            identity = m.hash_combine(int(name[2:18], 16), int(name.split('_')[1].split('.')[0]))
+            if identity in dropped or identity in library_slot:
+                continue
+        elif name.endswith('.meta') and name.startswith('0x'):
+            if int(name[2:18], 16) in dropped or int(name[2:18], 16) in library_slot:
+                continue
+        elif name.endswith('.key') and name.startswith('g_'):
+            if any(h in dropped or h in stale for h in stages_of_key(data)):
+                continue
+        elif name.endswith('.key') and name.startswith('c_') and len(data) >= 16:
+            if struct.unpack_from('<Q', data, 8)[0] in dropped or                     struct.unpack_from('<Q', data, 8)[0] in stale:
+                continue
+        out[name] = data
+    stats = dict(library_programs=len(library_programs), played_markers=len(marked),
+                 unmarked_library_stages_dropped=len(dropped),
+                 library_slot_copies_left_to_library=len(library_slot),
+                 stale_library_slots=len(stale),
+                 keys_dropped=sum(1 for n in files if n.endswith('.key')) -
+                 sum(1 for n in out if n.endswith('.key')))
+    return out, stats
+
+
 def write_pack(out, files, profile, selection):
     out.mkdir(parents=True, exist_ok=False)
     assets, blob = [], bytearray()
@@ -142,6 +230,7 @@ def cmd_delta(a):
     library_sha = None
     if a.lineage_library:
         library_files, _ = m.read_pack(a.lineage_library)
+        library_ids = library_index_map(library_files)
         library_sha = m.sha((a.lineage_library / 'manifest.json').read_bytes())
         merged.set_library(library_files)
     since_keys = read_key_names(a.since, a.generation) if a.since else {}
@@ -159,11 +248,14 @@ def cmd_delta(a):
                     if line.strip()}
             library_ok = shas == {library_sha}
         files, n_keys = read_lineage_delta(lineage, since_keys, a.generation)
+        unmarked = None
+        if a.lineage_library and not a.keep_unmarked:
+            files, unmarked = drop_unmarked_library_stages(lineage, files, library_ids, base_files)
         before = set(merged.keys)
         merged.add_lineage(str(lineage), files, False, library_ok)
         added = [k for k in merged.keys if k not in before and k not in base_keys]
         per_run[str(lineage)] = dict(new_key_files=n_keys, library_stamp_ok=library_ok,
-                                     new_unique_pipelines=len(added))
+                                     new_unique_pipelines=len(added), unmarked_filter=unmarked)
     delta_keys = [k for k, kind in merged.keys.items() if kind == 'g' and k not in base_keys]
     used = set()
     for k in delta_keys:
@@ -301,6 +393,9 @@ def main():
     d.add_argument('--generation', type=int, default=0, choices=(0, 1, 2))
     d.add_argument('--output', type=Path)
     d.add_argument('--dry-run', action='store_true')
+    d.add_argument('--keep-unmarked', action='store_true',
+                   help='keep unmarked cache stages of library programs (the old behaviour: they can be '
+                        'index-collided and crash the driver; see drop_unmarked_library_stages)')
     u = sub.add_parser('union', help='release recipes + delta recipes in one recipe pack')
     u.add_argument('--recipes', type=Path, required=True)
     u.add_argument('--add', type=Path, required=True)

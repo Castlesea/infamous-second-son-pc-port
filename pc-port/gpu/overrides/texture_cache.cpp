@@ -1610,6 +1610,26 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
     return it->second.Handle();
 }
 
+bool TextureCache::TexMemoRegRing() noexcept {
+    static const bool enabled = [] {
+        const char* p = std::getenv("ISS_TEX_MEMO_REG_RING");
+        const bool on = p && p[0] == '1';
+        std::fprintf(stderr, "TEX_MEMO_REG_RING %s\n", on ? "on" : "off");
+        return on;
+    }();
+    return enabled;
+}
+
+bool TextureCache::NativeTexRegRing() noexcept {
+    static const bool enabled = [] {
+        const char* p = std::getenv("ISS_NATIVE_TEX_REG_RING");
+        const bool on = p && p[0] == '1';
+        std::fprintf(stderr, "NATIVE_TEX_REG_RING %s\n", on ? "on" : "off");
+        return on;
+    }();
+    return enabled;
+}
+
 void TextureCache::RegisterImage(ImageId image_id) {
     std::scoped_lock writer{negative_index_writer_mutex};
     negative_image_index.BeginRegistryMutation();
@@ -1617,7 +1637,15 @@ void TextureCache::RegisterImage(ImageId image_id) {
     Image& image = slot_images[image_id];
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered),
                "Trying to register an already registered image");
-    BumpGeneration();
+    // ISS_TEX_MEMO_REG_RING=1: a new color image only invalidates the texture binding memos
+    // whose range it overlaps (texture_cache.h StructureGeneration). Depth images keep the full
+    // bump (stencil associations: GetAssociatedDepth).
+    if ((TexMemoRegRing() || NativeTexRegRing()) && !image.info.props.is_depth) {
+        NoteRegistration(image.info.guest_address,
+                         image.info.guest_address + image.info.guest_size);
+    } else {
+        BumpGeneration();
+    }
     image.flags |= ImageFlagBits::Registered;
     total_used_memory += Common::AlignUp(image.info.guest_size, 1024);
     g_gc.texture_bytes.fetch_add(image.info.guest_size, std::memory_order_relaxed);

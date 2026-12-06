@@ -696,8 +696,12 @@ static int32_t GUEST_ABI pad_read(int handle,PadData *out){
     // ISS_PAD_SCRIPT=fly (2026-12-05, the user's ask: "only flying, walking straight and pressing
     // the buttons"): straight ahead the whole time, no zigzag; jump every 2 s and keep CROSS held
     // in the air (glide/hover with the powers that have it), CIRCLE held 0.6 s every 3 s (dash),
-    // R1 every 5 s, SQUARE every 6 s, L1 every 11 s. Only a 0.5 s camera nudge every 25 s, so a
-    // wall cannot hold it for a whole run.
+    // R1 every 5 s, SQUARE every 6 s, L1 every 11 s.
+    // Direction (2026-12-06, the user: "make it change direction more"): after the first 6 s,
+    // every 3.5 s a camera turn from a fixed 8-step table (right/left, 0.4-1.3 s), so it changes
+    // course often, the net drift is ~0 (it keeps covering new blocks around the start instead of
+    // one straight line) and two runs still take the same path. fly runs before this date used a
+    // 0.5 s nudge every 25 s and are not comparable.
     if(script==6){double t=script_clock-script_delay;
         if(t>=0){out->ly=0;
             const double j=fmod(t,2.0);if(j<0.25||(j>=0.45&&j<1.3))out->buttons|=0x4000;
@@ -705,7 +709,10 @@ static int32_t GUEST_ABI pad_read(int handle,PadData *out){
             if(fmod(t+0.3,5.0)<0.25)out->buttons|=0x0800;
             if(fmod(t+2.5,6.0)<0.2)out->buttons|=0x8000;
             if(fmod(t+4.0,11.0)<0.25)out->buttons|=0x0400;
-            if(t>=25&&fmod(t,25.0)<0.5)out->rx=210;}}
+            if(t>=6){static const struct{uint8_t rx;float dur;}legs[8]={{235,0.8f},{20,1.2f},{235,0.5f},
+                    {235,1.0f},{20,0.7f},{20,0.9f},{235,1.3f},{20,0.4f}};
+                const double c=t-6;const int leg=(int)(c/3.5)%8;
+                if(fmod(c,3.5)<legs[leg].dur)out->rx=legs[leg].rx;}}}
     // ISS_PAD_SCRIPT=pause: after the delay OPTIONS is pressed once (0.3 s) and the game stays in
     // its pause menu (where the GPU hung for the user).
     if(script==2){double t=script_clock-script_delay;

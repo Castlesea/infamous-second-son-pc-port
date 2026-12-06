@@ -1609,7 +1609,36 @@ void NoteDivergence(const Segment& s, const u32* reg_array) {
 
 // The command processor's command buffer whose jobs it waits for one by one (JOB_WAIT).
 thread_local const u32* next_job_boundary = reinterpret_cast<const u32*>(~std::uintptr_t{0});
+thread_local int cp_wait_no_serve = 0;
 namespace {
+// ISS_CP_SERVE_POOL_WAIT=1 (native_passes.h SetCpWaitService): the command processor's waits for
+// the pool (~8% of its samples, 2026-12-06 ni1) also serve the guest's queued commands: a
+// readback queued meanwhile was waiting for the next packet boundary (readback_queue_ms).
+thread_local void (*cp_wait_service)(void*) = nullptr;
+thread_local void* cp_wait_service_ctx = nullptr;
+bool ServePoolWait() {
+    static const bool enabled = [] {
+        const char* p = std::getenv("ISS_CP_SERVE_POOL_WAIT");
+        const bool on = p && p[0] == '1';
+        std::fprintf(stderr, "CP_SERVE_POOL_WAIT %s\n", on ? "on" : "off");
+        return on;
+    }();
+    return enabled;
+}
+// submit.done_cv.wait(lock, pred), serving the guest's commands every 200 us when enabled. The
+// pool lock is released while they run (they never take it).
+template <typename Pred>
+void CpPoolWait(std::unique_lock<std::mutex>& lock, Pred pred) {
+    if (!cp_wait_service || cp_wait_no_serve != 0 || !ServePoolWait()) {
+        submit.done_cv.wait(lock, pred);
+        return;
+    }
+    while (!submit.done_cv.wait_for(lock, std::chrono::microseconds{200}, pred)) {
+        lock.unlock();
+        cp_wait_service(cp_wait_service_ctx);
+        lock.lock();
+    }
+}
 thread_local std::shared_ptr<DcbWork> cp_work;
 thread_local u32 cp_next_job = 0;
 bool JobWait() {
@@ -1672,7 +1701,7 @@ void WaitJob(std::unique_lock<std::mutex>& lock, DcbWork& work, u32 k) {
             return;
         }
     }
-    submit.done_cv.wait(lock, done);
+    CpPoolWait(lock, done);
     submit.cp_waits.fetch_add(1, std::memory_order_relaxed);
     submit.cp_wait_us.fetch_add(NowUs() - t0, std::memory_order_relaxed);
 }
@@ -1682,6 +1711,11 @@ void SetBoundary() {
                             : reinterpret_cast<const u32*>(~std::uintptr_t{0});
 }
 } // namespace
+
+void SetCpWaitService(void (*fn)(void*), void* ctx) {
+    cp_wait_service = fn;
+    cp_wait_service_ctx = ctx;
+}
 
 void WaitRecorded(const u32* dcb) {
     if (!SubmitMode()) return;
@@ -1699,7 +1733,7 @@ void WaitRecorded(const u32* dcb) {
         // others as the command processor reaches them (WaitRecordedAt).
         if (!scanned()) {
             const u64 t0 = NowUs();
-            submit.done_cv.wait(lock, scanned);
+            CpPoolWait(lock, scanned);
             submit.cp_waits.fetch_add(1, std::memory_order_relaxed);
             submit.cp_wait_us.fetch_add(NowUs() - t0, std::memory_order_relaxed);
         }
@@ -1717,7 +1751,7 @@ void WaitRecorded(const u32* dcb) {
     }
     if (done()) return;
     const u64 t0 = NowUs();
-    submit.done_cv.wait(lock, done);
+    CpPoolWait(lock, done);
     submit.cp_waits.fetch_add(1, std::memory_order_relaxed);
     submit.cp_wait_us.fetch_add(NowUs() - t0, std::memory_order_relaxed);
 }

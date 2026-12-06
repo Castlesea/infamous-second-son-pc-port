@@ -3418,6 +3418,24 @@ bool PipelineCache::RefreshComputeKey(iss::g4::CpOwner owner) {
 // Where shader compilation spends its time (ISS_SHADER_SPLIT=1): translate, emit, module, register.
 static std::array<std::atomic<u64>, 5> g_shader_split_ns{};
 static std::atomic<u64> g_new_programs{}, g_new_permutations{}, g_scouted_new_perm{};
+/// ISS_PERM_SPIRV_ALIAS=1 (default off, 2026-12-06). Most permutations made in play differ from
+/// an existing one of their program only in descriptor fields that do not change the code: their
+/// SPIR-V is byte-identical (dev42 runs on the kn3 cache: 152 of 172 new stages; 132 of 149 of
+/// those the harvested lineages do not hold). Each still got a new index, so a new stage hash, so
+/// a new pipeline compiled in play (~18 ms each, the "compile" slow frames). With the switch such
+/// a specialization takes the existing permutation (same SPIR-V, start bindings, runtime info,
+/// fetch shader and vertex attributes): what the new module would have done, by the same code.
+/// Measured offline without the runtime info condition: 245 of 461 in-play pipeline files (61 of
+/// 165 of those the lineages do not hold) then matched a pipeline the cache already had. The
+/// translation (~3 ms) is still paid once per session.
+static bool PermSpirvAlias() {
+    static const bool on = [] {
+        const char* v = std::getenv("ISS_PERM_SPIRV_ALIAS");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+static std::atomic<u64> g_spirv_aliases{}, g_spirv_alias_hits{};
 static void NoteShaderSplit(const std::array<u64, 5>& t) {
     static const bool enabled = [] {
         const char* value = std::getenv("ISS_SHADER_SPLIT");
@@ -3475,7 +3493,7 @@ vk::ShaderModule PipelineCache::CompileModuleIR(Shader::Info& info,
 vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                               const std::span<const u32>& code, size_t perm_idx,
                                               Shader::Backend::Bindings& binding,
-                                              iss::g4::CpOwner owner) {
+                                              iss::g4::CpOwner owner, u64* spirv_hash) {
     Common::Perf::ScopedTimer compile_timer{Common::Perf::ShaderCompiles,
                                             Common::Perf::ShaderCompileNs};
     LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
@@ -3507,6 +3525,10 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     }
 
     split[3] = Common::Perf::NowNs();
+    if (spirv_hash != nullptr) {
+        // ISS_PERM_SPIRV_ALIAS: the SPIR-V emitted (a patched module is never aliased).
+        *spirv_hash = is_patched ? 0 : (XXH3_64bits(spv.data(), spv.size() * sizeof(u32)) | 1);
+    }
     if (owner == iss::g4::CpOwner::Graphics)
         RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
     split[4] = Common::Perf::NowNs();
@@ -3820,12 +3842,16 @@ PipelineCache::Result PipelineCache::GetProgram(iss::g4::CpOwner owner, HwStage 
         const Shader::IR::Program* translated = pre != nullptr    ? &*pre->ir
                                                 : spec_entry != nullptr ? &*spec_entry->ir
                                                                   : nullptr;
+        u64 spirv0 = 0;
         const auto module =
             translated != nullptr
                 ? CompileModuleIR(program->info, compile_runtime_info, *translated, params.code, 0,
                                   binding, owner)
                 : CompileModule(program->info, compile_runtime_info, params.code, 0, binding,
-                                owner);
+                                owner, PermSpirvAlias() && owner == iss::g4::CpOwner::Graphics
+                                           ? &spirv0
+                                           : nullptr);
+        program->NoteSpirvHash(0, spirv0);
         if (spec_entry != nullptr) {
             // The flattened user data of this draw, from the command processor's registers.
             program->info.RefreshFlatBuf();
@@ -3913,7 +3939,11 @@ PipelineCache::Result PipelineCache::GetProgram(iss::g4::CpOwner owner, HwStage 
                                        HashCombine(params.hash, u64{*recent}));
             }
         }
-        for (const auto& entry : program->memo) {
+        u32 memo_count;
+        const Program::MemoEntry* const memo_entries =
+            program->MemoCandidates(memo_key, memo_count);
+        for (u32 memo_i = 0; memo_i < memo_count; ++memo_i) {
+            const auto& entry = memo_entries[memo_i];
             // The command processor is the only writer: plain (relaxed) reads.
             const u32 entry_perm = entry.perm_idx.load(std::memory_order_relaxed);
             if (entry.valid.load(std::memory_order_relaxed) &&
@@ -3933,6 +3963,15 @@ PipelineCache::Result PipelineCache::GetProgram(iss::g4::CpOwner owner, HwStage 
         }
         Common::Perf::Add(Common::Perf::SpecMemoMisses);
     }
+    // ISS_SPEC_MEMO_DIAG=1 (diagnostic, default off, 2026-12-06): each memo miss classed as a new
+    // permutation (compiled below), an existing permutation whose key this program had before
+    // (evicted from the ring: ISS_SPEC_MEMO_ENTRIES helps) or a key never seen (new content:
+    // only a cheaper miss helps), with the time of the specialization and the module search.
+    static const bool memo_diag = [] {
+        const char* v = std::getenv("ISS_SPEC_MEMO_DIAG");
+        return v && v[0] == '1';
+    }();
+    const u64 memo_diag_t0 = memo_diag && memoize ? Common::Perf::NowNs() : 0;
     auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
 
     size_t perm_idx = program->modules.size();
@@ -3941,6 +3980,46 @@ PipelineCache::Result PipelineCache::GetProgram(iss::g4::CpOwner owner, HwStage 
     vk::ShaderModule module{};
 
     const auto it = std::ranges::find(program->modules, spec, &Program::Module::spec);
+    if (memo_diag_t0 != 0) {
+        static std::mutex diag_mutex;
+        static std::unordered_set<u64> seen;
+        static u64 misses = 0, new_perm = 0, evicted = 0, first = 0, ns = 0;
+        const u64 spent = Common::Perf::NowNs() - memo_diag_t0;
+        std::scoped_lock lock{diag_mutex};
+        ++misses;
+        ns += spent;
+        const bool known = !seen.insert(HashCombine(params.hash, memo_key)).second;
+        if (it == program->modules.end()) ++new_perm;
+        else if (known) ++evicted;
+        else ++first;
+        if ((misses & 1023) == 0)
+            std::fprintf(stderr,
+                         "SPEC_MEMO_DIAG misses=%llu new_perm=%llu evicted=%llu first_seen=%llu "
+                         "avg_us=%.2f assoc=%u perms_of_this=%zu\n",
+                         (unsigned long long)misses, (unsigned long long)new_perm,
+                         (unsigned long long)evicted, (unsigned long long)first,
+                         double(ns) / 1000.0 / double(misses), Program::MemoAssocEntries(),
+                         program->modules.size());
+    }
+    // ISS_PERM_SPIRV_ALIAS: a specialization found before to compile to an existing
+    // permutation's SPIR-V takes that permutation at once (no translation, no new pipeline).
+    const bool spirv_alias = PermSpirvAlias() && owner == iss::g4::CpOwner::Graphics &&
+                             sw_stage != SwStage::TessellationControl &&
+                             sw_stage != SwStage::TessellationEval;
+    if (spirv_alias && it == program->modules.end()) {
+        for (const auto& [alias_spec, alias_idx] : program->spirv_aliases) {
+            if (alias_idx < program->modules.size() && alias_spec == spec) {
+                g_spirv_alias_hits.fetch_add(1, std::memory_order_relaxed);
+                info.AddBindings(binding);
+                perm_idx = alias_idx;
+                perm_hash = HashCombine(params.hash, perm_idx);
+                if (memoize) program->WriteMemo(memo_key, alias_idx);
+                if (auto& fetch = program->modules[perm_idx].spec.fetch_shader_data; !fetch.Empty())
+                    owner_fetch_shader = &fetch;
+                return std::make_tuple(&program->info, program->modules[perm_idx].module, perm_hash);
+            }
+        }
+    }
     if (it == program->modules.end() && owner == iss::g4::CpOwner::Graphics) {
         // An index no stored metadata has, so the saved permutation never overwrites another
         // one and is kept at the next preload (vk_pipeline_serialization.cpp, 2026-12-05).
@@ -3954,8 +4033,43 @@ PipelineCache::Result PipelineCache::GetProgram(iss::g4::CpOwner owner, HwStage 
         if (scouted != nullptr) {
             g_scouted_new_perm.fetch_add(1, std::memory_order_relaxed);
         }
+        u64 spirv_hash = 0;
         module = CompileModule(new_info, compile_runtime_info, params.code, perm_idx, binding,
-                               owner);
+                               owner, spirv_alias ? &spirv_hash : nullptr);
+        if (spirv_hash != 0) {
+            // The new specialization compiled to the SPIR-V of an existing permutation (same
+            // module, start bindings, runtime info, fetch shader and vertex attributes: the
+            // pipeline creation also reads the runtime info, sample shading, the auxiliary
+            // tessellation and discard shaders, not in the key): that permutation is
+            // used, so its pipelines (built or stored) are found instead of compiled again. The
+            // binding was advanced by the emission, as for a new permutation.
+            const auto& hashes = program->spirv_hashes;
+            for (u32 i = 0; i < program->modules.size() && i < hashes.size(); ++i) {
+                const auto& other = program->modules[i];
+                if (hashes[i] != spirv_hash || !other.module || !other.spec.Valid() ||
+                    other.spec.start != spec.start || other.spec.runtime_info != spec.runtime_info ||
+                    other.spec.fetch_shader_data != spec.fetch_shader_data ||
+                    other.spec.vs_attribs != spec.vs_attribs)
+                    continue;
+                instance.GetDevice().destroyShaderModule(module);
+                const u64 aliases = g_spirv_aliases.fetch_add(1, std::memory_order_relaxed) + 1;
+                if ((aliases & 15) == 1)
+                    std::fprintf(stderr,
+                                 "PERM_SPIRV_ALIAS aliases=%llu hits=%llu new_permutations=%llu\n",
+                                 (unsigned long long)aliases,
+                                 (unsigned long long)g_spirv_alias_hits.load(),
+                                 (unsigned long long)g_new_permutations.load());
+                if (program->spirv_aliases.size() < 64)
+                    program->spirv_aliases.emplace_back(std::move(spec), i);
+                perm_idx = i;
+                perm_hash = HashCombine(params.hash, perm_idx);
+                if (memoize) program->WriteMemo(memo_key, i);
+                if (auto& fetch = program->modules[perm_idx].spec.fetch_shader_data; !fetch.Empty())
+                    owner_fetch_shader = &fetch;
+                return std::make_tuple(&program->info, program->modules[perm_idx].module,
+                                       perm_hash);
+            }
+        }
 
         if (owner == iss::g4::CpOwner::Graphics) {
             RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
@@ -3965,6 +4079,7 @@ PipelineCache::Result PipelineCache::GetProgram(iss::g4::CpOwner owner, HwStage 
             // The scout reads graphics permutations under the same lock.
             std::unique_lock lock{program_cache_mutex};
             program->InsertPermut(module, std::move(spec), perm_idx);
+            program->NoteSpirvHash(perm_idx, spirv_hash);
         } else {
             program->AddPermut(module, std::move(spec));
         }

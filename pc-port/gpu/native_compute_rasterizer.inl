@@ -1055,7 +1055,7 @@ void Rasterizer::NativeComputeLearn(u64 key, const ComputePipeline* pipeline,
     t->push = push_data;
     t->push.buf_offsets.fill(0);
     t->samplers_generation = texture_cache.SamplersGeneration();
-    t->cache_generation = texture_cache.Generation();
+    t->cache_generation = NativeMaterial::TemplateGeneration(texture_cache);
 
     u32 written_slots = 0;
     for (const auto& slot : t->buffers) written_slots += slot.written;

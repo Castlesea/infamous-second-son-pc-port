@@ -4832,9 +4832,31 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                     memo_key = TexMemoKey(tsharp, static_cast<u32>(i), image_desc);
                 }
                 memo = &(*tex_memos)[(memo_key * 0x9E3779B97F4A7C15ULL) >> (64 - NumTexMemoBits)];
-                if (memo->key == memo_key && memo->generation == cache_generation &&
-                    memo->image_id &&
-                    memo->image_generation == texture_cache.ImageGeneration(memo->image_id)) {
+                // ISS_TEX_MEMO_REG_RING=1: a memo older than the cache generation still holds
+                // when only color images were registered since, none of them in its range.
+                const auto memo_current = [&] {
+                    if (memo->generation == cache_generation) return true;
+                    if (!memo->relaxed || !VideoCore::TextureCache::TexMemoRegRing() ||
+                        memo->structure_generation != texture_cache.StructureGeneration())
+                        return false;
+                    u64 checked = 0;
+                    if (!texture_cache.NoRegistrationSince(memo->reg_epoch, memo->lo, memo->hi,
+                                                           checked))
+                        return false;
+                    memo->reg_epoch = checked;
+                    // Every registration counted in cache_generation (read before) is in the
+                    // ring up to `checked`, and nothing else changed: current from here on.
+                    memo->generation = cache_generation;
+                    static std::atomic<u64> kept{};
+                    if (const u64 n = kept.fetch_add(1, std::memory_order_relaxed) + 1;
+                        (n & (n - 1)) == 0 && n >= 1024)
+                        std::fprintf(stderr, "TEX_MEMO_REG_RING kept=%llu\n",
+                                     static_cast<unsigned long long>(n));
+                    return true;
+                };
+                if (memo->key == memo_key && memo->image_id &&
+                    memo->image_generation == texture_cache.ImageGeneration(memo->image_id) &&
+                    memo_current()) {
                     Common::Perf::Add(Common::Perf::TexMemoHits);
                     auto& [image_id, desc] = image_bindings.emplace_back(
                         std::piecewise_construct, std::tuple{memo->image_id}, std::tuple{});
@@ -4895,6 +4917,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                 Common::Perf::Add(Common::Perf::TexMemoMisses);
                 memo->key = memo_key;
                 memo->generation = 0;
+                memo->relaxed = false; // ISS_TEX_MEMO_REG_RING: only a completed entry
                 memo->image_id = image_id;
                 image_sources.back().memo = memo;
             }
@@ -4963,6 +4986,16 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                         .view_backing = image.backing,
                         .view_info = desc.view_info,
                         .type = desc.type,
+                        // ISS_TEX_MEMO_REG_RING: the range a later registration must not touch
+                        // (the descriptor's and the image's), for color textures only.
+                        .structure_generation = texture_cache.StructureGeneration(),
+                        .reg_epoch = texture_cache.RegistrationEpoch(),
+                        .lo = std::min<VAddr>(desc.info.guest_address, image.info.guest_address),
+                        .hi = std::max<VAddr>(desc.info.guest_address + desc.info.guest_size,
+                                              image.info.guest_address + image.info.guest_size),
+                        .relaxed = VideoCore::TextureCache::TexMemoRegRing() &&
+                                   !image.info.props.is_depth &&
+                                   desc.type == VideoCore::TextureCache::BindingType::Texture,
                     };
                 }
             }

@@ -1020,10 +1020,42 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
         LOG_INFO(Render_Vulkan, "Prewarmed two 256 MiB upload buffers in {:.3f} ms",
                  (Common::Perf::NowNs() - start_ns) / 1'000'000.0);
     }
-    // ISS_PREWARM_DOWNLOAD_RING=1 (test switch, default off; vk_staging_buffer_pool.cpp
+    // ISS_PREWARM_LARGE_CLASSES="<mb>:<count>,..." (default "32:2,64:2,128:2,256:2" since
+    // 2026-12-06; "0" turns it off): upload staging buffers of these sizes made now. In play,
+    // RequestLarge made each size class the first time a streaming burst needed it, on the
+    // command processor: 48 allocations and 371 ms in a 120 s fly run over a user save, the
+    // 32/64 MB HostUncached ones taking 47-107 ms each (141-182 ms frames). With the prewarm the
+    // worst frame of 3 user saves went from ~95 ms to 39-75 ms, FPS unchanged (20261206-ab41).
+    // Sizes are rounded up to a power of two like RequestLarge does (ISS_STAGING_CLASSES).
+    const char* spec = std::getenv("ISS_PREWARM_LARGE_CLASSES");
+    if (!spec || !*spec) spec = "32:2,64:2,128:2,256:2";
+    if (spec[0] != '0') {
+        const u64 start_ns = Common::Perf::NowNs();
+        u64 total_mb = 0;
+        for (const char* p = spec; *p;) {
+            char* end = nullptr;
+            const u64 mb = std::strtoull(p, &end, 10);
+            u64 count = 1;
+            if (end && *end == ':') count = std::strtoull(end + 1, &end, 10);
+            if (mb > 16 && count > 0 && count <= 8) {
+                staging_pool.PrewarmLarge(std::bit_ceil(mb) << 20, MemoryType::HostUncached,
+                                          u32(count));
+                total_mb += std::bit_ceil(mb) * count;
+            }
+            if (!end || end == p) break;
+            p = end;
+            while (*p == ',' || *p == ' ') ++p;
+        }
+        std::fprintf(stderr, "PREWARM_LARGE_CLASSES %s total_mb=%llu ms=%.1f\n", spec,
+                     static_cast<unsigned long long>(total_mb),
+                     (Common::Perf::NowNs() - start_ns) / 1'000'000.0);
+    }
+    // ISS_PREWARM_DOWNLOAD_RING (default on since 2026-12-06, =0 off; vk_staging_buffer_pool.cpp
     // PrewarmRing): the download ring's blocks made now, not by the first in-play readback.
+    // That first readback retry made one 33-38 ms frame per session; with the prewarm the
+    // worst frame of that window was 25.7 and 26.1 ms in 2 guarded pairs (20261206-readback).
     if (const char* prewarm = std::getenv("ISS_PREWARM_DOWNLOAD_RING");
-        prewarm && prewarm[0] == '1') {
+        !prewarm || prewarm[0] != '0') {
         const u64 start_ns = Common::Perf::NowNs();
         const size_t blocks = staging_pool.PrewarmRing(MemoryType::HostCached);
         std::fprintf(stderr, "PREWARM_DOWNLOAD_RING blocks=%zu ms=%.3f\n", blocks,

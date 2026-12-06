@@ -171,6 +171,43 @@ public:
         return generation.load(std::memory_order_acquire);
     }
 
+    /// ISS_TEX_MEMO_REG_RING=1 (test switch, default off, 2026-12-06,
+    /// docs/handoffs/agente-engasgos-20261206.md): the registration of a new color image no longer
+    /// invalidates every texture binding memo. Generation() still grows (its other users are
+    /// unchanged); StructureGeneration() grows on everything else (unregister, replace, rebind,
+    /// depth images), and the color registrations are logged (RegistrationEpoch, a ring of their
+    /// guest ranges): a memo stays valid while no image registered since overlaps its range.
+    [[nodiscard]] static bool TexMemoRegRing() noexcept;
+    /// ISS_NATIVE_TEX_REG_RING=1 (test switch, default off, 2026-12-06): the native material and
+    /// compute templates compare StructureGeneration() instead of Generation() (TexturesValid's
+    /// fast path): a new color image no longer sends every template through the slow check.
+    /// Either switch makes color registrations leave the structure generation alone.
+    [[nodiscard]] static bool NativeTexRegRing() noexcept;
+    [[nodiscard]] u64 StructureGeneration() const noexcept {
+        return structure_generation.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] u64 RegistrationEpoch() const noexcept {
+        return reg_epoch.load(std::memory_order_acquire);
+    }
+    /// True when no image registered after `epoch` overlaps [lo, hi); `checked` gets the epoch
+    /// checked up to. False when not known (the ring wrapped). Lock free.
+    [[nodiscard]] bool NoRegistrationSince(u64 epoch, VAddr lo, VAddr hi,
+                                           u64& checked) const noexcept {
+        const u64 now = reg_epoch.load(std::memory_order_acquire);
+        if (now < epoch || now - epoch >= NumRegEntries) return false;
+        for (u64 e = epoch + 1; e <= now; ++e) {
+            const RegEntry& s = reg_ring[e % NumRegEntries];
+            if (s.epoch.load(std::memory_order_acquire) != e) return false;
+            const u64 a = s.lo.load(std::memory_order_relaxed);
+            const u64 b = s.hi.load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (s.epoch.load(std::memory_order_relaxed) != e) return false;
+            if (a < hi && lo < b) return false;
+        }
+        checked = now;
+        return true;
+    }
+
     /// Generation of an image: grows whenever the guest (or a GPU copy) wrote its memory, so
     /// that the image needs a refresh check before its next binding. Lock free.
     [[nodiscard]] u32 ImageGeneration(ImageId image_id) const noexcept {
@@ -573,6 +610,28 @@ private:
     std::atomic<u64> generation{1};
     std::atomic<u64> samplers_generation{1};
     void BumpGeneration() noexcept {
+        structure_generation.fetch_add(1, std::memory_order_release);
+        generation.fetch_add(1, std::memory_order_release);
+    }
+    // ISS_TEX_MEMO_REG_RING (TexMemoRegRing): see StructureGeneration.
+    std::atomic<u64> structure_generation{1};
+    std::atomic<u64> reg_epoch{0};
+    struct RegEntry {
+        std::atomic<u64> epoch{0}, lo{0}, hi{0};
+    };
+    static constexpr u64 NumRegEntries = 512;
+    std::unique_ptr<RegEntry[]> reg_ring{std::make_unique<RegEntry[]>(NumRegEntries)};
+    /// A color image registered (the registry lock held): Generation() grows, the structure
+    /// generation does not; its range is logged for the memos.
+    void NoteRegistration(VAddr lo, VAddr hi) noexcept {
+        const u64 e = reg_epoch.load(std::memory_order_relaxed) + 1;
+        RegEntry& s = reg_ring[e % NumRegEntries];
+        s.epoch.store(0, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        s.lo.store(lo, std::memory_order_relaxed);
+        s.hi.store(hi, std::memory_order_relaxed);
+        s.epoch.store(e, std::memory_order_release);
+        reg_epoch.store(e, std::memory_order_release);
         generation.fetch_add(1, std::memory_order_release);
     }
     static constexpr u32 NumImageGens = 1 << 16;

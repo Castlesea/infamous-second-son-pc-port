@@ -1273,6 +1273,22 @@ void Liverpool::Process(std::stop_token stoken) {
 #ifdef __linux__
     gpu_tid.store(gettid(), std::memory_order_release);
 #endif
+    // ISS_CP_SERVE_POOL_WAIT=1 (default off, 2026-12-06): while this thread waits for the native
+    // passes pool (WaitRecorded at a command buffer's start, WaitRecordedAt at a job boundary,
+    // both packet boundaries), the guest's queued commands run as they would at the next packet
+    // (ProcessCommands). Readbacks queued then waited up to the pool's wait (cp_wait p99 12.7 ms
+    // in heavy frames, 2026-10-19). The switch itself is read in native_passes.cpp.
+    iss::native_passes::SetCpWaitService(
+        [](void* ctx) {
+            auto* self = static_cast<Liverpool*>(ctx);
+            if (self->num_commands.load(std::memory_order_acquire) == 0) return;
+            static std::atomic<u64> served{};
+            if ((served.fetch_add(1, std::memory_order_relaxed) & 1023) == 0)
+                std::fprintf(stderr, "CP_SERVE_POOL_WAIT served=%llu\n",
+                             static_cast<unsigned long long>(served.load()));
+            self->ProcessCommands();
+        },
+        this);
 
     while (!stoken.stop_requested()) {
         {
@@ -3166,6 +3182,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                       command.NumBytes()});
                     const auto following = dcb.subspan(count + 1);
                     size_t cursor = 0;
+                    // ISS_CP_SERVE_POOL_WAIT: no guest command between the gathered copies.
+                    const iss::native_passes::NoServeScope no_serve{};
                     while (copies.size() <= packet_budget && cursor < following.size()) {
                         const auto* next = reinterpret_cast<const PM4Header*>(following.data() + cursor);
                         if (next->type != 3 || next->type3.opcode != PM4ItOpcode::DmaData) break;

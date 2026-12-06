@@ -1080,6 +1080,13 @@ private:
         const void* view_backing{}; ///< The image backing the view belongs to.
         VideoCore::ImageViewInfo view_info{};
         VideoCore::TextureCache::BindingType type{};
+        // ISS_TEX_MEMO_REG_RING (TextureCache::StructureGeneration): what a memo made before
+        // color images were registered needs to stay valid (relaxed: a color texture).
+        u64 structure_generation{};
+        u64 reg_epoch{};
+        VAddr lo{};
+        VAddr hi{};
+        bool relaxed{};
     };
     static constexpr u32 NumTexMemoBits = 12;
     static constexpr size_t NumTexMemos = size_t{1} << NumTexMemoBits;

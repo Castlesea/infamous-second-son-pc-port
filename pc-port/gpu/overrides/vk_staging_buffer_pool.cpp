@@ -228,8 +228,16 @@ StagingBufferRef StagingBufferPool::RequestLarge(u64 size, MemoryType type, bool
             .held = false,
             .prewarmed = false,
         });
-        g_large_alloc_ns.fetch_add(Common::Perf::NowNs() - alloc_start, std::memory_order_relaxed);
+        const u64 alloc_ns = Common::Perf::NowNs() - alloc_start;
+        g_large_alloc_ns.fetch_add(alloc_ns, std::memory_order_relaxed);
         g_large_alloc_bytes.fetch_add(allocation_size, std::memory_order_relaxed);
+        // Every allocation in play, so the prewarm list (ISS_PREWARM_LARGE_CLASSES, buffer_cache.cpp)
+        // can be checked against what a run really needed (2026-12-06: 48 allocations, 371 ms of
+        // the command processor in a 120 s fly run, one 105 ms frame).
+        if (g_large_allocs.load(std::memory_order_relaxed) < 256)
+            std::fprintf(stderr, "STAGING_LARGE_ALLOC type=%u request_mb=%.1f alloc_mb=%.0f ms=%.1f\n",
+                         u32(type), double(size) / 1048576.0, double(allocation_size) / 1048576.0,
+                         double(alloc_ns) / 1e6);
         g_large_allocs.fetch_add(1, std::memory_order_relaxed);
         NoteLargeAlloc();
     } else {

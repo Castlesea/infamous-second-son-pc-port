@@ -4,6 +4,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdlib>
 #include <functional>
 #include <filesystem>
 #include <mutex>
@@ -99,14 +100,45 @@ struct Program {
         std::atomic<u64> key{};
         std::atomic<bool> valid{};
     };
+    /// ISS_SPEC_MEMO_ENTRIES (test switch, 2026-12-06). Unset or 16: the ring as before, its 16
+    /// entries inside the Program, searched in order. 32, 64 or 128: a set-associative memo of
+    /// that many entries, allocated outside the Program only then: the key picks a set of 2
+    /// entries, so a lookup reads 2 entries whatever the size. In the frames where new content
+    /// arrives a program bound with more distinct descriptor formats than 16 evicted its own
+    /// entries and every binding missed (specialization_memo_misses +~71 per such frame). The
+    /// first test (dev42) made the ring 64 long, searched in order and always allocated: fewer
+    /// slow frames, -4.5 fps in the heaviest scene (User6, A/B 20261206-ab42).
     static constexpr size_t NumMemoEntries = 16;
+    static constexpr u32 MemoWays = 2;
+    static u32 MemoAssocEntries() noexcept {
+        static const u32 entries = [] {
+            const char* v = std::getenv("ISS_SPEC_MEMO_ENTRIES");
+            const long n = v ? std::strtol(v, nullptr, 10) : 0;
+            return u32(n <= long(NumMemoEntries) ? 0 : n <= 32 ? 32 : n <= 64 ? 64 : 128);
+        }();
+        return entries;
+    }
     std::array<MemoEntry, NumMemoEntries> memo{};
     std::atomic<u32> memo_next{}; ///< Published to the graphics scout thread.
+    std::unique_ptr<MemoEntry[]> memo_assoc{
+        MemoAssocEntries() != 0 ? new MemoEntry[MemoAssocEntries()] : nullptr};
+    u64 memo_victims{}; ///< Command processor only: per set, the way written last (64 sets at most).
 
-    /// Command processor: remembers the permutation of a key (oldest entry replaced).
-    void WriteMemo(u64 key, u32 perm_idx) noexcept {
-        const u32 next = memo_next.load(std::memory_order_relaxed);
-        auto& entry = memo[next];
+    static u32 MemoSet(u64 key) noexcept {
+        return u32(key ^ (key >> 32)) & (MemoAssocEntries() / MemoWays - 1);
+    }
+
+    /// Command processor (the only writer: plain relaxed reads): the entries the key can be in.
+    const MemoEntry* MemoCandidates(u64 key, u32& count) const noexcept {
+        if (memo_assoc) [[unlikely]] {
+            count = MemoWays;
+            return memo_assoc.get() + MemoSet(key) * MemoWays;
+        }
+        count = u32(NumMemoEntries);
+        return memo.data();
+    }
+
+    static void StoreMemo(MemoEntry& entry, u64 key, u32 perm_idx) noexcept {
         const u32 seq = entry.seq.load(std::memory_order_relaxed);
         entry.seq.store(seq + 1, std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_release);
@@ -114,34 +146,80 @@ struct Program {
         entry.perm_idx.store(perm_idx, std::memory_order_relaxed);
         entry.valid.store(true, std::memory_order_relaxed);
         entry.seq.store(seq + 2, std::memory_order_release);
+    }
+
+    /// Scout thread: the entry's permutation if it holds the key, read consistently.
+    static bool LoadMemo(const MemoEntry& entry, u64 key, u32& perm_idx) noexcept {
+        const u32 seq = entry.seq.load(std::memory_order_acquire);
+        if ((seq & 1) != 0) {
+            return false;
+        }
+        const bool valid = entry.valid.load(std::memory_order_relaxed);
+        const u64 entry_key = entry.key.load(std::memory_order_relaxed);
+        const u32 entry_perm = entry.perm_idx.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (entry.seq.load(std::memory_order_relaxed) != seq) {
+            return false;
+        }
+        if (valid && entry_key == key) {
+            perm_idx = entry_perm;
+            return true;
+        }
+        return false;
+    }
+
+    /// Command processor: remembers the permutation of a key (ring: oldest entry replaced; sets:
+    /// the entry of the key, else a free one, else the one not written last).
+    void WriteMemo(u64 key, u32 perm_idx) noexcept {
+        if (memo_assoc) [[unlikely]] {
+            const u32 set = MemoSet(key);
+            MemoEntry* const ways = memo_assoc.get() + set * MemoWays;
+            const auto holds = [key](const MemoEntry& e) {
+                return e.valid.load(std::memory_order_relaxed) &&
+                       e.key.load(std::memory_order_relaxed) == key;
+            };
+            u32 way;
+            if (holds(ways[0])) way = 0;
+            else if (holds(ways[1])) way = 1;
+            else if (!ways[0].valid.load(std::memory_order_relaxed)) way = 0;
+            else if (!ways[1].valid.load(std::memory_order_relaxed)) way = 1;
+            else way = u32((memo_victims >> set) & 1) ^ 1;
+            memo_victims = (memo_victims & ~(u64{1} << set)) | (u64{way} << set);
+            StoreMemo(ways[way], key, perm_idx);
+            return;
+        }
+        const u32 next = memo_next.load(std::memory_order_relaxed);
+        StoreMemo(memo[next], key, perm_idx);
         memo_next.store((next + 1) % NumMemoEntries, std::memory_order_release);
     }
 
     /// Scout thread: the permutation remembered for the key, read consistently, most recent
     /// entries first.
     bool ReadMemo(u64 key, u32& perm_idx) const noexcept {
+        if (memo_assoc) [[unlikely]] {
+            const MemoEntry* const ways = memo_assoc.get() + MemoSet(key) * MemoWays;
+            return LoadMemo(ways[0], key, perm_idx) || LoadMemo(ways[1], key, perm_idx);
+        }
         const u32 next = memo_next.load(std::memory_order_acquire);
         for (size_t n = 0; n < NumMemoEntries; ++n) {
             // A stale next value only changes the order of the atomic memo probes.
-            const auto& entry =
-                memo[(NumMemoEntries + next - 1 - n) % NumMemoEntries];
-            const u32 seq = entry.seq.load(std::memory_order_acquire);
-            if ((seq & 1) != 0) {
-                continue;
-            }
-            const bool valid = entry.valid.load(std::memory_order_relaxed);
-            const u64 entry_key = entry.key.load(std::memory_order_relaxed);
-            const u32 entry_perm = entry.perm_idx.load(std::memory_order_relaxed);
-            std::atomic_thread_fence(std::memory_order_acquire);
-            if (entry.seq.load(std::memory_order_relaxed) != seq) {
-                continue;
-            }
-            if (valid && entry_key == key) {
-                perm_idx = entry_perm;
+            if (LoadMemo(memo[(NumMemoEntries + next - 1 - n) % NumMemoEntries], key, perm_idx)) {
                 return true;
             }
         }
         return false;
+    }
+
+    /// ISS_PERM_SPIRV_ALIAS (vk_pipeline_cache.cpp, 2026-12-06): the hash of the SPIR-V of each
+    /// permutation, by index (0: unknown), and the specializations found to compile to the
+    /// SPIR-V of an existing permutation, with its index. Command processor only, except the
+    /// hashes the preload writes under program_cache_mutex before play.
+    std::vector<u64> spirv_hashes;
+    std::vector<std::pair<Shader::StageSpecialization, u32>> spirv_aliases;
+    void NoteSpirvHash(size_t perm_idx, u64 hash) {
+        if (hash == 0) return;
+        if (spirv_hashes.size() <= perm_idx) spirv_hashes.resize(perm_idx + 1);
+        spirv_hashes[perm_idx] = hash;
     }
 
     Program() = default;
@@ -297,7 +375,7 @@ private:
     vk::ShaderModule CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                    const std::span<const u32>& code, size_t perm_idx,
                                    Shader::Backend::Bindings& binding,
-                                   iss::g4::CpOwner owner);
+                                   iss::g4::CpOwner owner, u64* spirv_hash = nullptr);
     /// CompileModule after the translation (done by another thread): emit, module, register.
     vk::ShaderModule CompileModuleIR(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                      const Shader::IR::Program& ir_program,

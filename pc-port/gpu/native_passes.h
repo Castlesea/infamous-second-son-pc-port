@@ -188,6 +188,19 @@ void WaitRecorded(const u32* dcb);
 /// packet it reaches, which waits for the job recording that packet once it crosses into it.
 extern thread_local const u32* next_job_boundary;
 void WaitRecordedSlow(const u32* packet);
+/// ISS_CP_SERVE_POOL_WAIT=1 (test switch, default off, 2026-12-06,
+/// docs/handoffs/agente-engasgos-20261206.md): while the command processor waits here for the
+/// pool (WaitRecorded, WaitRecordedAt), it runs `fn` every 200 us: the guest's queued commands
+/// (readbacks waiting for the command processor). Set once by the command processor thread.
+void SetCpWaitService(void (*fn)(void*), void* ctx);
+/// No service inside this scope (a packet half processed, e.g. a DMA batch being gathered).
+extern thread_local int cp_wait_no_serve;
+struct NoServeScope {
+    NoServeScope() { ++cp_wait_no_serve; }
+    ~NoServeScope() { --cp_wait_no_serve; }
+    NoServeScope(const NoServeScope&) = delete;
+    NoServeScope& operator=(const NoServeScope&) = delete;
+};
 inline void WaitRecordedAt(const u32* packet) {
     if (packet >= next_job_boundary) WaitRecordedSlow(packet);
 }

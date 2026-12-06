@@ -367,10 +367,18 @@ static void BuildWrites(const Template& t, const vk::DescriptorBufferInfo* buffe
 
 // Whether every texture of the template is still the one it was learned with (command
 // processor). Nothing is changed.
+// ISS_NATIVE_TEX_REG_RING=1 (TextureCache::NativeTexRegRing): the generation a template keeps in
+// cache_generation. The structure generation does not grow when a color image is registered: a
+// registration frees no image and no view, which is all the slow path below checks again.
+static u64 TemplateGeneration(const VideoCore::TextureCache& cache) {
+    return VideoCore::TextureCache::NativeTexRegRing() ? cache.StructureGeneration()
+                                                       : cache.Generation();
+}
+
 template <typename T> // a material or compute template (images, cache_generation)
 static bool TexturesValid(VideoCore::TextureCache& cache, const T& t, bool& stale) {
     stale = false;
-    const u64 generation = cache.Generation();
+    const u64 generation = TemplateGeneration(cache);
     const bool same_cache = generation == t.cache_generation.load(std::memory_order_relaxed);
     for (const auto& cap : t.images) {
         if (!cap.id) continue;
@@ -419,7 +427,7 @@ static bool HandlesAlive(const VideoCore::TextureCache& cache, const Template& t
     for (const auto& cap : t.images) {
         if (!cap.id) continue;
         if (cap.id.index >= (1u << 16)) { // TextureCache::NumImageGens: no per-image generation
-            if (cache.Generation() != t.cache_generation.load(std::memory_order_relaxed)) return false;
+            if (TemplateGeneration(cache) != t.cache_generation.load(std::memory_order_relaxed)) return false;
             continue;
         }
         if (cache.ImageGeneration(cap.id) != cap.generation) return false;
@@ -619,7 +627,7 @@ void Rasterizer::NativeMaterialLearn(u64 state_key, const GraphicsPipeline* pipe
     t->push = push_data;
     t->push.buf_offsets.fill(0);
     t->samplers_generation = texture_cache.SamplersGeneration();
-    t->cache_generation = texture_cache.Generation();
+    t->cache_generation = TemplateGeneration(texture_cache);
 
     // The formats of the rendering, as Scheduler::BeginRendering attaches the views.
     t->num_colors = render.num_color_attachments;
