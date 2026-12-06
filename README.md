@@ -142,7 +142,7 @@ The whole controller is on the keyboard too, while the game window has the focus
   - frame rate limit: Unlimited, or 30 to 240;
   - HUD width: on screens wider than 16:9 the HUD edges stay in a centred 16:9 or 21:9 area, or go to the full width.
 - **Graphics:**
-  - upscaling: FSR 1 on any graphics card, or DLSS on NVIDIA RTX. DLSS needs NVIDIA's own files, which are not included: put `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`, `sl.pcl.dll` and `nvngx_dlss.dll` from the [Streamline SDK 2.14.16](https://github.com/NVIDIA-RTX/Streamline/releases) (`bin\x64`) into a `dlss` folder;
+  - upscaling: FSR 1 on any graphics card, or DLSS on NVIDIA RTX. DLSS needs NVIDIA's own files, which are not included: put `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`, `sl.pcl.dll` and `nvngx_dlss.dll` from the [Streamline SDK 2.14.16](https://github.com/NVIDIA-RTX/Streamline/releases) (`bin\x64`) into a `dlss` folder next to the launcher;
   - field of view: 90% to 130% of the game's;
   - GPU memory: Auto reads the game's memory from copies in video memory on NVIDIA (`ISS_UNIFIED_MEMORY=0`) and in place elsewhere. On an RTX 5070 Ti the in-place reads went over PCIe: the tiled lighting shader took 33-50 ms per frame, 22 FPS instead of 117 at 1080p.
 
