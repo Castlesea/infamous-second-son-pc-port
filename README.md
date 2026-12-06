@@ -1,5 +1,9 @@
 # inFAMOUS Second Son — native PC port (Windows)
 
+Get it on RecompLauncher, which sets it up and keeps it updated for you:
+
+[![Get it on RecompLauncher](https://recomplauncher.com/assets/press/launcher/badge-dark.svg)](https://recomplauncher.com/game/infamous-second-son-pc-port)
+
 ![Delsin at a D.U.P. checkpoint in the forest, 123 FPS](docs/media/forest-checkpoint.jpg)
 *Ryzen 7 7800X3D + Radeon RX 9070 XT, Vulkan, VSync off: 123 FPS (7.5 ms a frame).*
 
@@ -13,10 +17,6 @@ An experimental native Windows port of the PS4 game *inFAMOUS Second Son*.
 > **You need your own copy of the game.** No game files, keys or copyrighted assets are part of this repository or its releases.
 
 **[⬇ Download](https://github.com/Castlesea/infamous-second-son-pc-port/releases)** · **[▶ Video showcase](https://youtu.be/V8LJlxHLb_Q)** · **[Report a problem](https://github.com/Castlesea/infamous-second-son-pc-port/issues/new/choose)**
-
-Or get it on RecompLauncher, which sets it up and keeps it updated for you:
-
-[![Get it on RecompLauncher](https://recomplauncher.com/assets/press/launcher/badge-dark.svg)](https://recomplauncher.com/game/infamous-second-son-pc-port)
 
 ## Quick start
 
