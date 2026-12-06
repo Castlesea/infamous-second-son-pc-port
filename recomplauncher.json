@@ -1,0 +1,352 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "inFAMOUS Second Son PC Port",
+  "repo": "Castlesea/infamous-second-son-pc-port",
+  "inputs": [
+    {
+      "id": "game",
+      "role": "game",
+      "label": "Your inFAMOUS Second Son game folder (CUSA00004 or CUSA00223, decrypted, with the 1.07 update): the one with eboot.bin in it.",
+      "formats": [
+        { "type": "folder" }
+      ],
+      "check": {
+        "file": "eboot.bin",
+        "ids": [ "CUSA00004", "CUSA00223" ]
+      }
+    }
+  ],
+  "prepare": {
+    "program": [ "inFAMOUS Second Son Launcher.exe" ],
+    "args": [
+      "--prepare",
+      "--game-dir={input:game}"
+    ],
+    "label": "Checks your copy and prepares it for the PC (a few seconds)",
+    "done": [
+      "{install}/user/prepared/boot-linked.bin",
+      "{install}/user/prepared/boot-linked.bin.source"
+    ]
+  },
+  "start": {
+    "program": [ "inFAMOUS Second Son Launcher.exe" ],
+    "args": [
+      "--play",
+      "--game",
+      "second-son",
+      "--game-dir={input:game}"
+    ]
+  },
+  "saves": [
+    "{install}/user/saves"
+  ],
+  "folders": {
+    "saves": [
+      {
+        "path": "{install}/user/saves"
+      }
+    ],
+    "logs": [
+      {
+        "path": "{install}/user/logs"
+      }
+    ]
+  },
+  "actions": [
+    { "id": "saves", "label": "Open Saves Folder", "open": "saves" },
+    { "id": "logs", "label": "Open Logs Folder", "help": "Attach the newest one when you report a problem.", "open": "logs" }
+  ],
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [
+        {
+          "path": "{install}/user/launcher.ini"
+        }
+      ]
+    }
+  ],
+  "settings": [
+    {
+      "id": "window_mode",
+      "label": "Window Mode",
+      "group": "Display",
+      "help": "Alt+Enter also switches in the game.",
+      "choices": [
+        { "label": "Windowed", "set": { "window_mode": "0" } },
+        { "label": "Fullscreen", "set": { "window_mode": "1" } }
+      ],
+      "defaults": { "window_mode": "0" }
+    },
+    {
+      "id": "resolution",
+      "label": "Resolution",
+      "group": "Display",
+      "help": "Wider than 16:9 shows more to the sides. Desktop uses your monitor's.",
+      "choices": [
+        { "label": "1920 x 1080", "set": { "resolution": "1920x1080" } },
+        { "label": "2560 x 1440", "set": { "resolution": "2560x1440" } },
+        { "label": "3840 x 2160", "set": { "resolution": "3840x2160" } },
+        { "label": "2560 x 1080 (21:9)", "set": { "resolution": "2560x1080" } },
+        { "label": "3440 x 1440 (21:9)", "set": { "resolution": "3440x1440" } },
+        { "label": "3840 x 1600 (24:10)", "set": { "resolution": "3840x1600" } },
+        { "label": "3840 x 1080 (32:9)", "set": { "resolution": "3840x1080" } },
+        { "label": "5120 x 1440 (32:9)", "set": { "resolution": "5120x1440" } },
+        { "label": "Desktop", "set": { "resolution": "desktop" } }
+      ],
+      "defaults": { "resolution": "1920x1080" }
+    },
+    {
+      "id": "vsync",
+      "label": "V-Sync",
+      "group": "Display",
+      "help": "Keeps the picture from tearing. Off has the lowest input delay.",
+      "choices": [
+        { "label": "On", "set": { "vsync": "Fifo" } },
+        { "label": "Off", "set": { "vsync": "Immediate" } }
+      ],
+      "defaults": { "vsync": "Fifo" }
+    },
+    {
+      "id": "fps_limit",
+      "label": "Frame Rate Limit",
+      "group": "Display",
+      "help": "Above your monitor's refresh rate it needs V-Sync Off.",
+      "choices": [
+        { "label": "Unlimited", "set": { "fps_limit": "0" } },
+        { "label": "30", "set": { "fps_limit": "30" } },
+        { "label": "40", "set": { "fps_limit": "40" } },
+        { "label": "50", "set": { "fps_limit": "50" } },
+        { "label": "60", "set": { "fps_limit": "60" } },
+        { "label": "75", "set": { "fps_limit": "75" } },
+        { "label": "90", "set": { "fps_limit": "90" } },
+        { "label": "100", "set": { "fps_limit": "100" } },
+        { "label": "120", "set": { "fps_limit": "120" } },
+        { "label": "144", "set": { "fps_limit": "144" } },
+        { "label": "165", "set": { "fps_limit": "165" } },
+        { "label": "240", "set": { "fps_limit": "240" } }
+      ],
+      "defaults": { "fps_limit": "0" }
+    },
+    {
+      "id": "hud_width",
+      "label": "HUD Width",
+      "group": "Display",
+      "help": "Where the edges of the HUD sit on an ultrawide screen.",
+      "choices": [
+        { "label": "16:9", "set": { "hud_width": "1.7778" } },
+        { "label": "21:9", "set": { "hud_width": "2.3704" } },
+        { "label": "Full Width", "set": { "hud_width": "0" } }
+      ],
+      "defaults": { "hud_width": "1.7778" }
+    },
+    {
+      "id": "upscaling",
+      "label": "Upscaling",
+      "group": "Graphics",
+      "help": "FSR 1 works on any card. DLSS needs an NVIDIA RTX card and NVIDIA's files in the dlss folder (see the project's README).",
+      "choices": [
+        { "label": "Off", "set": { "upscaling": "off" } },
+        { "label": "FSR 1", "set": { "upscaling": "fsr" } },
+        { "label": "DLSS", "set": { "upscaling": "dlss" } }
+      ],
+      "defaults": { "upscaling": "off" }
+    },
+    {
+      "id": "upscale_quality",
+      "label": "Upscaling Quality",
+      "group": "Graphics",
+      "help": "Used when Upscaling is on. Lower draws a smaller picture and runs faster.",
+      "choices": [
+        { "label": "Native", "set": { "upscale_quality": "1" } },
+        { "label": "Quality", "set": { "upscale_quality": "0.667" } },
+        { "label": "Balanced", "set": { "upscale_quality": "0.58" } },
+        { "label": "Performance", "set": { "upscale_quality": "0.5" } }
+      ],
+      "defaults": { "upscale_quality": "1" }
+    },
+    {
+      "id": "shader_mode",
+      "label": "Shader Compilation",
+      "group": "Graphics",
+      "help": "Skip is smoother, with objects appearing a moment late. Wait never leaves one out.",
+      "choices": [
+        { "label": "Skip", "set": { "shader_mode": "1" } },
+        { "label": "Wait", "set": { "shader_mode": "0" } }
+      ],
+      "defaults": { "shader_mode": "1" }
+    },
+    {
+      "id": "fov",
+      "label": "Field of View",
+      "group": "Graphics",
+      "help": "100% is the game's own. Higher shows more around the camera.",
+      "choices": [
+        { "label": "90%", "set": { "fov": "90" } },
+        { "label": "100%", "set": { "fov": "100" } },
+        { "label": "105%", "set": { "fov": "105" } },
+        { "label": "110%", "set": { "fov": "110" } },
+        { "label": "115%", "set": { "fov": "115" } },
+        { "label": "120%", "set": { "fov": "120" } },
+        { "label": "130%", "set": { "fov": "130" } }
+      ],
+      "defaults": { "fov": "100" }
+    },
+    {
+      "id": "blur_effects",
+      "label": "Blur Effects",
+      "group": "Graphics",
+      "help": "Depth of field (distant blur) and motion blur. All On is the game's own look.",
+      "choices": [
+        { "label": "All On", "set": { "blur_effects": "11" } },
+        { "label": "No Depth of Field", "set": { "blur_effects": "01" } },
+        { "label": "No Motion Blur", "set": { "blur_effects": "10" } },
+        { "label": "All Off", "set": { "blur_effects": "00" } }
+      ],
+      "defaults": { "blur_effects": "11" }
+    },
+    {
+      "id": "gpu_memory",
+      "label": "GPU Memory",
+      "group": "Graphics",
+      "help": "Leave it on Auto unless the game runs far slower than it should.",
+      "advanced": true,
+      "choices": [
+        { "label": "Auto", "set": { "gpu_memory": "auto" } },
+        { "label": "In Place", "set": { "gpu_memory": "1" } },
+        { "label": "Video Memory", "set": { "gpu_memory": "0" } }
+      ],
+      "defaults": { "gpu_memory": "auto" }
+    },
+    {
+      "id": "language",
+      "label": "Language",
+      "group": "Game",
+      "help": "Your copy has either the European or the North American languages. One it lacks plays in English.",
+      "choices": [
+        { "label": "English", "set": { "language": "1" } },
+        { "label": "French", "set": { "language": "2" } },
+        { "label": "Italian (Europe)", "set": { "language": "5" } },
+        { "label": "German (Europe)", "set": { "language": "4" } },
+        { "label": "Spanish (Europe)", "set": { "language": "3" } },
+        { "label": "Dutch (Europe)", "set": { "language": "6" } },
+        { "label": "Portuguese (Europe)", "set": { "language": "7" } },
+        { "label": "Russian (Europe)", "set": { "language": "8" } },
+        { "label": "Polish (Europe)", "set": { "language": "16" } },
+        { "label": "Turkish (Europe)", "set": { "language": "19" } },
+        { "label": "Danish (Europe)", "set": { "language": "14" } },
+        { "label": "Finnish (Europe)", "set": { "language": "12" } },
+        { "label": "Norwegian (Europe)", "set": { "language": "15" } },
+        { "label": "Swedish (Europe)", "set": { "language": "13" } },
+        { "label": "Spanish (North America)", "set": { "language": "20" } },
+        { "label": "Portuguese (North America)", "set": { "language": "17" } }
+      ],
+      "defaults": { "language": "1" }
+    },
+    {
+      "id": "stick_spray",
+      "label": "Spray Can on the Right Stick",
+      "group": "Controls",
+      "help": "For controllers without motion controls: L3+R3 holds the can, the stick aims, A shakes it and RB recenters.",
+      "choices": [
+        { "label": "On", "set": { "stick_spray": "1" } },
+        { "label": "Off", "set": { "stick_spray": "0" } }
+      ],
+      "defaults": { "stick_spray": "1" }
+    },
+    {
+      "id": "stick_swipe",
+      "label": "Touchpad Swipes on the Right Stick",
+      "group": "Controls",
+      "help": "Hold a touchpad button (View) and push the stick to swipe.",
+      "choices": [
+        { "label": "On", "set": { "stick_swipe": "1" } },
+        { "label": "Off", "set": { "stick_swipe": "0" } }
+      ],
+      "defaults": { "stick_swipe": "1" }
+    },
+    {
+      "id": "stick_deadzone",
+      "label": "Stick Dead Zone",
+      "group": "Controls",
+      "help": "Raise it if Delsin or the camera moves with the sticks untouched.",
+      "choices": [
+        { "label": "Off", "set": { "stick_deadzone": "0" } },
+        { "label": "5%", "set": { "stick_deadzone": "5" } },
+        { "label": "10%", "set": { "stick_deadzone": "10" } },
+        { "label": "15%", "set": { "stick_deadzone": "15" } },
+        { "label": "20%", "set": { "stick_deadzone": "20" } },
+        { "label": "25%", "set": { "stick_deadzone": "25" } }
+      ],
+      "defaults": { "stick_deadzone": "0" }
+    },
+    {
+      "id": "diagnostics",
+      "label": "Freeze and Crash Reports",
+      "group": "Troubleshooting",
+      "help": "Writes what the game was doing when it froze or crashed. Turn it on before you report a problem.",
+      "advanced": true,
+      "choices": [
+        { "label": "Off", "set": { "diagnostics": "0" } },
+        { "label": "On", "set": { "diagnostics": "1" } }
+      ],
+      "defaults": { "diagnostics": "0" }
+    },
+    {
+      "id": "blackbox",
+      "label": "GPU Crash Report",
+      "group": "Troubleshooting",
+      "help": "Writes a report if the graphics card stops responding.",
+      "advanced": true,
+      "choices": [
+        { "label": "On", "set": { "blackbox": "1" } },
+        { "label": "Off", "set": { "blackbox": "0" } }
+      ],
+      "defaults": { "blackbox": "1" }
+    },
+    {
+      "id": "perf_log",
+      "label": "Performance Log",
+      "group": "Troubleshooting",
+      "help": "Records the graphics card time of each frame in the log.",
+      "advanced": true,
+      "choices": [
+        { "label": "Off", "set": { "perf_log": "0" } },
+        { "label": "On", "set": { "perf_log": "1" } }
+      ],
+      "defaults": { "perf_log": "0" }
+    },
+    {
+      "id": "cp_core",
+      "label": "Dedicated CPU Core",
+      "group": "Troubleshooting",
+      "help": "Gives the renderer a CPU core of its own. Try Off on a CPU with few cores.",
+      "advanced": true,
+      "choices": [
+        { "label": "On", "set": { "cp_core": "auto" } },
+        { "label": "Off", "set": { "cp_core": "off" } }
+      ],
+      "defaults": { "cp_core": "auto" }
+    },
+    {
+      "id": "pause_paths",
+      "label": "Pause Menu Acceleration",
+      "group": "Troubleshooting",
+      "help": "Try Off if the pause menu freezes the game.",
+      "advanced": true,
+      "choices": [
+        { "label": "On", "set": { "pause_paths": "0" } },
+        { "label": "Off", "set": { "pause_paths": "63" } }
+      ],
+      "defaults": { "pause_paths": "0" }
+    }
+  ],
+  "system": {
+    "windows": {
+      "version": "10",
+      "graphics": { "vulkan": "1.3" }
+    }
+  }
+}

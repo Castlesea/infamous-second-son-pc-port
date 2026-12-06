@@ -14,6 +14,8 @@ An experimental native Windows port of the PS4 game *inFAMOUS Second Son*.
 
 **[⬇ Download](https://github.com/Castlesea/infamous-second-son-pc-port/releases)** · **[▶ Video showcase](https://youtu.be/V8LJlxHLb_Q)** · **[Report a problem](https://github.com/Castlesea/infamous-second-son-pc-port/issues/new/choose)**
 
+<a href="https://recomplauncher.com/game/infamous-second-son-pc-port"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
 ## Quick start
 
 You need Windows 10 or 11 (64-bit), a graphics card with Vulkan 1.3, and your own decrypted copy of the game with its **1.07 update** (CUSA00004 Europe or CUSA00223 North America).
@@ -21,6 +23,8 @@ You need Windows 10 or 11 (64-bit), a graphics card with Vulkan 1.3, and your ow
 1. Download the zip of the [newest release](https://github.com/Castlesea/infamous-second-son-pc-port/releases) and extract it into a **new folder** you can write to (not Program Files).
 2. Run `inFAMOUS Second Son Launcher.exe` and pick your game folder: the one with `eboot.bin`, `sce_sys` and `sce_module`.
 3. Press PLAY. The first start prepares the game and its shaders, which takes a few minutes, once.
+
+**With [RecompLauncher](https://recomplauncher.com/game/infamous-second-son-pc-port)** (v0.3.1 and newer): install the port there, pick your game folder once and press Play. The port's settings are on the game's page, and your saves are backed up. First Light, the DLC folder and the controller layout are still set in `inFAMOUS Second Son Launcher.exe`, in the port's folder.
 
 *inFAMOUS First Light* (1.04, CUSA00897 or CUSA00575) also starts from the same launcher. On Intel CPUs it still crashes ([#71](https://github.com/Castlesea/infamous-second-son-pc-port/issues/71)).
 
@@ -62,7 +66,7 @@ What is still translated today is the rest of the GPU command processor; moving 
   - Pop-in of some buildings and map structures. v0.3.0 keeps high-resolution textures for twice as many city blocks, which reduces it.
   - Shader compiles in areas no cache has seen yet (a new player's first session).
   - Lower frame rate in the densest views (command processor bound).
-  - Sessions over an hour are not tested on v0.3.0; earlier versions could lose frame rate after about 50 minutes ([#66](https://github.com/Castlesea/infamous-second-son-pc-port/issues/66)).
+  - Sessions over an hour are not tested since v0.3.0; earlier versions could lose frame rate after about 50 minutes ([#66](https://github.com/Castlesea/infamous-second-son-pc-port/issues/66)).
   - No mouse camera yet ([#9](https://github.com/Castlesea/infamous-second-son-pc-port/issues/9)).
 
 ## Controls

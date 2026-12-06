@@ -13,7 +13,7 @@ body:
     attributes:
       label: Release
       description: The name of the zip you downloaded.
-      placeholder: v0.3.0
+      placeholder: v0.3.1
     validations:
       required: true
   - type: dropdown

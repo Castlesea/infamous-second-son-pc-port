@@ -281,6 +281,8 @@ fs::path ConfigPath() { return g_user / "launcher.ini"; }
 
 const char* SettingValue(const char* key);
 
+std::string g_saved_language; // launcher.ini's, also when the game folder it names lacks it
+
 void LoadConfig() {
     std::ifstream f(ConfigPath());
     std::string line, language;
@@ -337,6 +339,7 @@ void LoadConfig() {
         }
         g_extra.erase(aa);
     }
+    g_saved_language = language;
     ApplyEdition(language);
     ReadPadMap();
 }
@@ -395,6 +398,13 @@ std::string UnifiedMemoryValue() {
 fs::path PathOption(const char* key, const fs::path& fallback) {
     const auto it = g_extra.find(key);
     return it != g_extra.end() && !it->second.empty() ? fs::path(Widen(it->second)) : fallback;
+}
+
+// Started by RecompLauncher (recomplauncher.json at the top of the release): it picks the game
+// folder, runs --prepare and then --play, and updates the port's files itself.
+bool UnderRecompLauncher() {
+    const wchar_t* v = _wgetenv(L"RECOMPLAUNCHER");
+    return v && !wcscmp(v, L"1");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1059,6 +1069,9 @@ std::wstring LaunchGame(HWND notify) {
     env[L"ISS_STOP_FILE"] = (g_session.log_dir / "stop.request").wstring();
     // Settings.
     env[L"ISS_FULLSCREEN"] = Widen(SettingValue("window_mode"));
+    // RecompLauncher's Big Picture mode (a controller, no keyboard): always fullscreen.
+    if (const wchar_t* mode = _wgetenv(L"RECOMPLAUNCHER_MODE"); UnderRecompLauncher() && mode && !wcscmp(mode, L"bigpicture"))
+        env[L"ISS_FULLSCREEN"] = L"1";
     env[L"BB_PRESENT_MODE"] = Widen(SettingValue("vsync"));
     env[L"BB_FPS_LIMIT"] = Widen(SettingValue("fps_limit"));
     // Flips are taken on vblank ticks (240 Hz): a limit that does not divide it would snap to the
@@ -1279,6 +1292,7 @@ std::vector<BYTE> PngOfSize(Bitmap& src, int size) {
 }
 
 void ApplyExeIcon() {
+    if (UnderRecompLauncher()) return; // the release's files are its own to update
     if (!g_game_info->second_son_art || !CheckGameDir(g_game_dir).empty()) return;
     wchar_t self_buf[MAX_PATH];
     GetModuleFileNameW(nullptr, self_buf, MAX_PATH);
@@ -2823,6 +2837,104 @@ bool SmallScreen() {
     return GetSystemMetrics(SM_CXSCREEN) <= 1280 && GetSystemMetrics(SM_CYSCREEN) <= 800;
 }
 
+// A line for the program that started this one (a windowed program has no console: the pipe it was
+// given), in UTF-8.
+void PrintLine(const std::wstring& line) {
+    const std::string text = Narrow(line) + "\n";
+    DWORD written = 0;
+    if (HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE); out && out != INVALID_HANDLE_VALUE)
+        WriteFile(out, text.data(), DWORD(text.size()), &written, nullptr);
+}
+
+constexpr wchar_t kGameDirFlag[] = L"--game-dir=";
+// The folder of a --game-dir=<folder> argument, else empty.
+std::wstring GameDirArgument(const wchar_t* arg) {
+    constexpr size_t n = std::size(kGameDirFlag) - 1;
+    return wcsncmp(arg, kGameDirFlag, n) ? std::wstring() : fs::path(arg + n).make_preferred().wstring();
+}
+
+// launcher.exe --prepare --game-dir=<game folder>: RecompLauncher's setup step, without a window.
+// Second Son's folder is checked, kept in launcher.ini and prepared into user\prepared. Prints
+// "progress <0-1> <step>" lines, and "wrong-input game <reason>" when the folder cannot be used.
+int PrepareForLauncher(const std::wstring& dir) {
+    const auto wrong = [](const std::wstring& why) {
+        PrintLine(L"wrong-input game " + why);
+        return 1;
+    };
+    const bool first_run = !fs::exists(ConfigPath());
+    LoadConfig();
+    if (first_run && SmallScreen()) g_settings[0].index = 1;
+    if (const std::wstring why = CheckGameDir(dir); !why.empty()) return wrong(why);
+    g_game_dir = dir;
+    ApplyEdition(g_saved_language);
+    if (const std::wstring why = GameFilesProblem(); !why.empty()) {
+        if (AnsiSafe(g_root.wstring())) return wrong(why);
+        PrintLine(why); // the port's own folder, not the game's
+        return 1;
+    }
+    const fs::path image = g_user / "prepared" / "boot-linked.bin";
+    std::error_code ec;
+    fs::remove(image.wstring() + L".tmp", ec); // a step that was cancelled
+    if (PreparedReady()) {
+        SaveConfig();
+        PrintLine(L"progress 1 Already built");
+        return 0;
+    }
+    fs::remove(image.wstring() + L".source", ec); // written last: without it the image is not ready
+    const std::wstring why = iss_prepare::PrepareGame(dir, image, [](float p, const wchar_t* step) {
+        wchar_t number[16];
+        swprintf(number, 16, L"%.2f", p);
+        PrintLine(std::wstring(L"progress ") + number + L" " + step);
+    });
+    if (!why.empty()) {
+        if (why.rfind(L"Unsupported eboot.bin", 0) == 0) return wrong(why);
+        PrintLine(why);
+        return 1;
+    }
+    SaveConfig();
+    return 0;
+}
+
+// launcher.exe --guard <log dir> <cache work> <game pid> <launcher pid>: RecompLauncher's Stop ends
+// only the process it started, the --play launcher. With that one gone and the game still running,
+// the game is asked to close (ISS_STOP_FILE), ended if it does not, and its session finished.
+void StartGuard() {
+    wchar_t self[MAX_PATH];
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    std::wstring cmd = L"\"" + std::wstring(self) + L"\" --guard \"" + g_session.log_dir.wstring() + L"\" \"" +
+                       g_session.cache_work.wstring() + L"\" " + std::to_wstring(g_game_pid) + L" " +
+                       std::to_wstring(GetCurrentProcessId());
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(self, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr,
+                        g_root.c_str(), &si, &pi))
+        return;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+}
+
+void Guard(DWORD game_pid, DWORD launcher_pid) {
+    HANDLE game = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, game_pid);
+    if (!game) return;
+    if (HANDLE launcher = OpenProcess(SYNCHRONIZE, FALSE, launcher_pid)) {
+        const HANDLE both[] = {game, launcher};
+        const DWORD first = WaitForMultipleObjects(2, both, FALSE, INFINITE);
+        CloseHandle(launcher);
+        if (first == WAIT_OBJECT_0) { // the game closed: the launcher finishes its session
+            CloseHandle(game);
+            return;
+        }
+    }
+    std::ofstream(g_session.log_dir / "stop.request") << "stop\n";
+    if (WaitForSingleObject(game, 10000) != WAIT_OBJECT_0) {
+        TerminateProcess(game, 1);
+        WaitForSingleObject(game, 5000);
+    }
+    CloseHandle(game);
+    FinishCache(g_session, game_pid);
+}
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
@@ -2856,6 +2968,23 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             CoUninitialize();
             return 0;
         }
+        if (argv && argc == 6 && !wcscmp(argv[1], L"--guard")) {
+            g_session.log_dir = argv[2];
+            g_session.cache_work = argv[3];
+            g_user = g_session.cache_work.parent_path().parent_path();
+            Guard(DWORD(_wtoi(argv[4])), DWORD(_wtoi(argv[5])));
+            LocalFree(argv);
+            GdiplusShutdown(gdi_token);
+            CoUninitialize();
+            return 0;
+        }
+        if (argv && argc == 3 && !wcscmp(argv[1], L"--prepare") && !wcsncmp(argv[2], kGameDirFlag, std::size(kGameDirFlag) - 1)) {
+            const int code = PrepareForLauncher(GameDirArgument(argv[2]));
+            LocalFree(argv);
+            GdiplusShutdown(gdi_token);
+            CoUninitialize();
+            return code;
+        }
         if (argv && argc == 4 && !wcscmp(argv[1], L"--prepare")) {
             // launcher.exe --prepare <game folder> <out file>: exit code 0 on success; the reason
             // of a failure goes to <out file>.error.
@@ -2879,12 +3008,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         CoUninitialize();
         return 0;
     }
-    // launcher.exe [--game second-son|first-light] [--play]. --game picks the game; without it the
+    // launcher.exe [--game second-son|first-light] [--play] [--game-dir=<folder>]. --game picks the game; without it the
     // window opens on the one chosen last (user\game.txt) and --play starts Second Son (the
     // shortcuts made before First Light). --play: the game at once with the saved settings (a Steam
     // launch option). The launcher shows no window and waits for the game, then finishes its session;
     // without a game folder or prepared files it opens as usual and presses PLAY itself.
+    // --game-dir: this game folder instead of launcher.ini's (RecompLauncher).
     bool play_at_start = false;
+    std::wstring game_dir;
     const Game* game = FindGame([] {
         std::string key;
         std::ifstream(g_user_base / "game.txt") >> key;
@@ -2896,6 +3027,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
         for (int i = 1; argv && i < argc; ++i) {
             if (!wcscmp(argv[i], L"--play")) play_at_start = true;
+            else if (const std::wstring dir = GameDirArgument(argv[i]); !dir.empty()) game_dir = dir;
             else if (!wcscmp(argv[i], L"--game") && i + 1 < argc) game = FindGame(Narrow(argv[++i])), named = true;
         }
         if (argv) LocalFree(argv);
@@ -2907,6 +3039,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     LoadConfig();
     if (first_run && SmallScreen()) g_settings[0].index = 1; // the game fullscreen on a Deck
     if (game && game != g_game_info) SelectGame(game);
+    if (!game_dir.empty() && CheckGameDir(game_dir).empty()) {
+        g_game_dir = game_dir;
+        ApplyEdition(g_saved_language);
+    }
     if (play_at_start && CheckGameDir(g_game_dir).empty() && PreparedReady()) {
         std::error_code ec;
         std::wstring why = GameFilesProblem();
@@ -2917,6 +3053,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         }
         DWORD code = 0;
         if (why.empty()) {
+            if (UnderRecompLauncher()) StartGuard();
             WaitForSingleObject(g_game, INFINITE);
             GetExitCodeProcess(g_game, &code);
             CloseHandle(g_game);

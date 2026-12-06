@@ -9,6 +9,8 @@ python scripts/build_release.py [--name NAME]
   shaders/recipes/ the shader recipes: which pipelines the game uses (hashes, render states,
                   vertex formats), no shader code; the port rebuilds them from the user's files
   README.txt, LICENSE.txt, THIRD_PARTY.txt
+  recomplauncher.json  RecompLauncher's Easy Setup and settings (from the repository's top folder);
+                  it must stay at the top of the zip. Name the zip <NAME>-Windows-x64.zip.
 No game file, no shader derived from the game, no user data: the launcher asks for the user's own
 game folder on first launch and prepares it (launcher/prepare_game.cpp)."""
 import argparse
@@ -166,6 +168,7 @@ def build(name, base=None, recipes=None):
     (out / 'README.txt').write_text(README, encoding='utf-8')
     (out / 'THIRD_PARTY.txt').write_text(THIRD_PARTY, encoding='utf-8')
     shutil.copy2(ROOT / 'LICENSE', out / 'LICENSE.txt')
+    shutil.copy2(ROOT.parent / 'recomplauncher.json', out / 'recomplauncher.json')
     if sum(scrub_paths(f) for f in sorted(out.rglob('*')) if f.suffix.lower() in ('.exe', '.dll')):
         sys.exit('a binary still names a user folder')
     manifest = []
