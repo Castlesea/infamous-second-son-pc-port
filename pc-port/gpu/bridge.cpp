@@ -409,6 +409,16 @@ extern "C" int iss_gpu_initialize(const IssGpuCallbacks *callbacks){
     std::fprintf(stderr,"PORT_TUNING large_read_memo=%d\n",descriptor_fast);
     const bool occlusion=[] {const char *p=std::getenv("ISS_REAL_OCCLUSION");return p&&p[0]=='1';}();
     tuning.real_occlusion=occlusion;
+    // ISS_WAVE_BARRIERS=1 (default 0; ported from HayatoG/iss_pc bridge.cpp, their default 1 since
+    // 2026-12-03): compute workgroups split across host subgroups get a barrier after the buffer
+    // stores of their uniform loops (GPU particle sorting within a GCN wave, which NVIDIA's 32-wide
+    // subgroups split: flickering smoke from vents and burning cars). The recompiler side was already
+    // here (vk_pipeline_cache.cpp, compute variant bit 2) but nothing turned it on. On: every compute
+    // shader of the other variant is compiled again once (in-game compiles), and AOT compute recipes
+    // made without it do not match.
+    const bool wave_barriers=[] {const char *p=std::getenv("ISS_WAVE_BARRIERS");return p&&p[0]=='1';}();
+    tuning.wave_memory_barriers=wave_barriers;
+    std::fprintf(stderr,"PORT_TUNING wave_memory_barriers=%d\n",wave_barriers);
     const char *readback_setting=std::getenv("ISS_READBACK_WINDOW_KB");
     const long readback_kb=readback_setting?std::strtol(readback_setting,nullptr,10):512;
     tuning.readback_window_bytes=(readback_kb==64||readback_kb==128)?u64(readback_kb)*1024:512*1024;

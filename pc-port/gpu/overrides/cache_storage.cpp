@@ -122,6 +122,8 @@ bool TakePrefetched(const std::filesystem::path& path, std::vector<u8>& out) {
 } // namespace
 
 namespace Storage {
+/// The loose-file cache directory (empty in the archive mode): BlobStored.
+std::filesystem::path g_loose_cache_dir;
 
 void ProcessIO(const std::stop_token& stoken) {
     Common::SetCurrentThreadName("shadPS4:PipelineCacheIO");
@@ -186,6 +188,7 @@ void DataBase::Open() {
         }
     } else {
         cache_path = GetUserPath(PathType::CacheDir) / game_info.GameSerial();
+        g_loose_cache_dir = cache_path;
         if (!std::filesystem::exists(cache_path)) {
             std::filesystem::create_directories(cache_path);
         }
@@ -380,6 +383,24 @@ void DataBase::FinishPreload() {
         mz_zip_writer_init_from_reader(&zip_ar, cache_path.string().c_str());
         ar_is_read_only = false;
     }
+}
+
+/// ISS (2026-12-05): whether a blob is stored, for the permutation indices of vk_pipeline_cache.cpp
+/// (a new permutation takes an index no stored metadata has). Loose files only: the archive mode
+/// answers false, and LooseCache() says so.
+bool LooseCache() {
+    return !g_loose_cache_dir.empty();
+}
+bool BlobStored(BlobType type, const std::string& name) {
+    if (g_loose_cache_dir.empty()) return false;
+    auto path = g_loose_cache_dir / name;
+    path.replace_extension(GetBlobFileExtension(type));
+    std::error_code ec;
+    return std::filesystem::exists(path, ec);
+}
+/// The cache generation's tag (the metadata extension), for names of blobs that depend on it.
+std::string GenerationTag() {
+    return GetBlobFileExtension(BlobType::ShaderMeta);
 }
 
 } // namespace Storage

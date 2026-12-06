@@ -14,8 +14,39 @@ _Static_assert(sizeof(GuestStat)==120,"PS4 stat layout");
 typedef struct { HANDLE host; SRWLOCK lock; int active; char path[1024]; } File;
 static SRWLOCK log_lock = SRWLOCK_INIT;
 static FILE *io_log;
+// The last 16 file events worth seeing in a crash report (issue #77: a crash right after the
+// shader preparation with no hint of what the game was loading): opens, failed opens and failed
+// reads. Other reads are left out (streaming would fill the ring; short reads at the end of a
+// file are normal). Written under log_lock; the crash report reads it without the lock (best effort).
+typedef struct { uint64_t tick; const char *op; int fd, err; int64_t offset; uint64_t requested, completed; char path[200]; } RecentFile;
+static RecentFile recent_files[16];
+static unsigned recent_next, recent_failed_reads, recent_failed_opens;
+static void note_recent(const char *op,int fd,const char *path,int64_t offset,uint64_t requested,uint64_t completed,int err) {
+    const int failed=err!=0, is_read=!strcmp(op,"read"), is_open=!strcmp(op,"open");
+    if(!(is_open||(is_read&&failed)))return;
+    RecentFile *r=&recent_files[recent_next++%16];
+    r->tick=GetTickCount64();r->op=op;r->fd=fd;r->err=err;r->offset=offset;r->requested=requested;r->completed=completed;
+    snprintf(r->path,sizeof(r->path),"%s",path?path:"");
+    // The first 32 of each to stderr as they happen.
+    if(is_read&&recent_failed_reads++<32)
+        fprintf(stderr,"FILE_READ_FAILED %s fd=%d offset=%lld requested=%llu got=%llu err=%d\n",r->path,fd,
+                (long long)offset,(unsigned long long)requested,(unsigned long long)completed,err);
+    if(is_open&&failed&&recent_failed_opens++<32)
+        fprintf(stderr,"FILE_OPEN_FAILED %s errno=%d\n",r->path,err);
+}
+void runtime_files_dump_recent(void) {
+    const unsigned end=recent_next,count=end<16?end:16;
+    for(unsigned i=end-count;i!=end;++i){const RecentFile *r=&recent_files[i%16];
+        printf("PROBE_RECENT_FILE {\"tick_ms\":%llu,\"op\":\"%s\",\"fd\":%d,\"err\":%d,\"offset\":%lld,\"requested\":%llu,\"got\":%llu,\"path\":\"%s\"}\n",
+               (unsigned long long)r->tick,r->op?r->op:"",r->fd,r->err,(long long)r->offset,
+               (unsigned long long)r->requested,(unsigned long long)r->completed,r->path);}
+    printf("PROBE_FILE_TOTALS {\"failed_reads\":%u,\"failed_opens\":%u,\"now_ms\":%llu}\n",
+           recent_failed_reads,recent_failed_opens,(unsigned long long)GetTickCount64());
+    fflush(stdout);
+}
 static void trace_io(const char *op,int fd,const char *path,int64_t offset,uint64_t requested,uint64_t completed,DWORD native,int err) {
     AcquireSRWLockExclusive(&log_lock);
+    note_recent(op,fd,path,offset,requested,completed,err);
     if(!io_log){const char *p=getenv("ISS_IO_LOG");if(p)io_log=fopen(p,"a");}
     if(io_log){fprintf(io_log,"%llu\t%lu\t%s\t%d\t%lld\t%llu\t%llu\t%lu\t%d\t%s\n",
         (unsigned long long)GetTickCount64(),GetCurrentThreadId(),op,fd,(long long)offset,
@@ -93,6 +124,10 @@ int runtime_file_mount(unsigned slot,const char *guest,const char *host,int read
 void runtime_file_unmount(unsigned slot){if(slot>=16)return;AcquireSRWLockExclusive(&registry);mounts[slot].active=0;ReleaseSRWLockExclusive(&registry);}
 static int32_t GUEST_ABI open_file(const char *path,int32_t flags,uint16_t mode) {
     (void)mode; char translated[2048]; int writing=(flags&3)|| (flags&0x600);
+    // ISS_TEST_SKIP_SPLASH=1 (test runs only, scripts/release_run.py): the opening movie is not
+    // found, so the game goes on to the save without its ~10 s.
+    static int skip_splash=-1;if(skip_splash<0){const char *v=getenv("ISS_TEST_SKIP_SPLASH");skip_splash=v&&v[0]=='1';}
+    if(skip_splash&&path&&strstr(path,"/movies/cutscene/splash")){printf("TEST_SKIP_SPLASH %s\n",path);return error(2);}
     int e=translate(path,translated,sizeof(translated),writing); if(e) return error(e);
     DWORD access=(flags&3)==0?GENERIC_READ:(flags&3)==1?GENERIC_WRITE:GENERIC_READ|GENERIC_WRITE;
     DWORD disposition=(flags&0x200)?((flags&0x800)?CREATE_NEW:(flags&0x400)?CREATE_ALWAYS:OPEN_ALWAYS):
@@ -110,6 +145,22 @@ static int32_t GUEST_ABI open_file(const char *path,int32_t flags,uint16_t mode)
     if(flags&8){LARGE_INTEGER zero={0};SetFilePointerEx(host,zero,NULL,FILE_END);}
     ReleaseSRWLockExclusive(&registry);printf("Opened %s fd=%d\n",path,fd);
     {size_t n=strlen(path);if(n>5&&!strcmp(path+n-5,".xpps"))gpu_file_opened(path);}
+    {
+        // Issue #77: the crash after the shader preparation is a lookup at eboot 0x44b3a6 of the
+        // name 0x27E19C68A92873B4, which art/cache/all_shaders.xpps (636,272 bytes, 1.07) holds
+        // at 0x1e3a0. Its size and those 8 bytes, once per session, tell a pack with other
+        // content apart from one that was not loaded in time.
+        size_t n=strlen(path);static volatile LONG checked;
+        if(n>=16&&!_stricmp(path+n-16,"all_shaders.xpps")&&InterlockedExchange(&checked,1)==0){
+            LARGE_INTEGER size={0};unsigned long long name=0;DWORD got=0;OVERLAPPED at={0};at.Offset=0x1e3a0;
+            GetFileSizeEx(host,&size);
+            HANDLE again=CreateFileA(translated,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
+            if(again!=INVALID_HANDLE_VALUE){ReadFile(again,&name,8,&got,&at);CloseHandle(again);}
+            fprintf(stderr,"ALL_SHADERS_CHECK size=%lld name_at_0x1e3a0=%s\n",(long long)size.QuadPart,
+                    got==8&&name==0x27E19C68A92873B4ULL?"present":"MISSING");
+            fflush(stderr);
+        }
+    }
     return fd;
 }
 static File *acquire_file(int fd) {

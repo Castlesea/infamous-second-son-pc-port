@@ -5,7 +5,9 @@
 #include "geometry.h"
 #include "ultrawide.h"
 #include "late_reads.h"
+#include "hires_slots.h"  // ISS_HIRES_SLOTS (more hires texture slots in the city, hires_slots.cpp)
 #include "../src/runtime.h"
+#include "tod_gate.h"  // ISS_INSTALL_GATE_FIX / ISS_TOD_WATCH (ported from HayatoG/iss_pc 98f295b3)
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -117,7 +119,11 @@ extern "C" int native_install_hooks(unsigned char *image,std::uint64_t size){
     if(ultrawide<0)return ultrawide;
     const int late_particles=iss::native::InstallParticleLateRead(image,size);
     if(late_particles<0)return late_particles;
-    const int installed=reduction+geometry+spin+markers+jobs+ultrawide+late_particles;
+    // Black city (#76), ported from HayatoG/iss_pc 98f295b3: off unless ISS_INSTALL_GATE_FIX=wanted|all
+    // or ISS_TOD_WATCH=1; never fails the boot (refuses with no writes on another eboot).
+    const int install_gate=iss::native::tod_gate::Install(image,size);
+    if(iss::native::InstallHiresSlots(image,size)<0)return -1;  // off unless ISS_HIRES_SLOTS=5..12
+    const int installed=reduction+geometry+spin+markers+jobs+ultrawide+late_particles+install_gate;
     const char *feedback=std::getenv("ISS_FEEDBACK_IDENTITY");
     if(!feedback||feedback[0]!='1')return installed;
     if(!gpu_feedback_identity_available()){

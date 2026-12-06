@@ -61,10 +61,15 @@ uintptr_t gpu_resolve(const char *identity);
 int gpu_handle_fault(EXCEPTION_POINTERS *exception);
 // The stacks of all threads into the session's log folder (crash-threads.txt).
 void gpu_dump_threads(unsigned long tid);
+// The game's last file events (opens, failed opens, short or failed reads), printed by the
+// crash report as PROBE_RECENT_FILE lines (files.c; issue #77).
+void runtime_files_dump_recent(void);
 int gpu_readback(uint64_t address,uint64_t size);
 int gpu_invalidate(uint64_t address,uint64_t size);
 int gpu_feedback_identity_available(void);
 void gpu_file_opened(const char *guest_path);
+/// Milliseconds since the game came into play (30 flips in a row with 1500+ draws), 0 before.
+uint64_t gpu_gameplay_ms(void);
 void gpu_feedback_identity(uint64_t owner_object,uint64_t shader_object,uint64_t record_address);
 int native_install_hooks(unsigned char *image,uint64_t size);
 const char *runtime_api_name(const char *identity);

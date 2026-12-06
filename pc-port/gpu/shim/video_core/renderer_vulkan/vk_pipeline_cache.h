@@ -390,6 +390,8 @@ private:
     } graphics_reuse;
     u64 graphics_reuse_checks{}, graphics_reuse_hits{}, graphics_reuse_verified{};
     std::unordered_set<u64> xray_dumped; ///< Shaders whose code the frame x-ray wrote.
+    /// Preloaded pipelines the driver refused, replaced in graphics_pipelines (kept alive).
+    std::vector<std::unique_ptr<GraphicsPipeline>> failed_graphics_pipelines;
     std::array<const Shader::Info*, MaxShaderStages> infos{};
     /// The stages of the current draw taken from the scout (TakeScoutedStage), by stage.
     std::array<const Shader::Info*, MaxShaderStages> taken_scout_infos{};

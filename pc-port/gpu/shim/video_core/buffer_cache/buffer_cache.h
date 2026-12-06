@@ -4,6 +4,8 @@
 #pragma once
 
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <mutex>
 #include <span>
@@ -46,6 +48,60 @@ class StagingBufferPool;
 } // namespace Vulkan
 
 namespace VideoCore {
+
+/// The residency table's lock (ported from HayatoG/iss_pc 98f295b3, "road to 120 FPS",
+/// 2026-11-26): an SRW lock, so PeekArena / PeekPublishedArena can share it when
+/// ISS_RESIDENCY_SHARED_PEEK=1 (default 0: every holder exclusive, as std::mutex was). The
+/// native-pass pool threads look up an arena for every buffer of every draw (~35k a frame); with
+/// the exclusive mutex they spent ~half their time acquiring it (their 1080p A/B: 87.9 -> 103-108
+/// FPS). Writers stay exclusive. Not recursive; not for condition variables. Defined at the end of
+/// overrides/buffer_cache.cpp (no <windows.h> here).
+class SrwSharedMutex {
+public:
+    void lock() noexcept;
+    bool try_lock() noexcept;
+    void unlock() noexcept;
+    void lock_shared() noexcept;
+    bool try_lock_shared() noexcept;
+    void unlock_shared() noexcept;
+
+private:
+    void* srw{}; ///< an SRWLOCK (SRWLOCK_INIT is all zero)
+};
+
+/// Lean huge reads (ported from HayatoG/iss_pc 98f295b3, "lighting memory phase 2").
+/// ISS_TABLE_LEAN=1 (default 0; theirs on): a read-only binding over 1 GB (the 2.86 GB night
+/// lighting table) keeps its FULL size in the descriptor (the shaders see the same range), but
+/// only its first LeanPrefixBytes are made resident and uploaded. Their phase 1 measured the 31
+/// material vertex shaders reading that binding only as gl_InstanceIndex * (48|53) dwords (under
+/// 132 KB); the lighting data they use comes through their small bindings, which make their own
+/// ranges resident. Theirs: VRAM -2.6 GB, RAM -1.9 GB, FPS and night screenshots unchanged.
+/// ISS_TABLE_LEAN_HEAP=1 (with ISS_TABLE_LEAN=1; theirs on): lean from 512 MB instead of 1 GB (a
+/// table shader bound with the whole 512 MB heap at boot): about -0.5 GB more. They pair it with the
+/// native compute prefault (ISS_NATIVE_COMPUTE_PREFAULT=1): without it compute misses rise sharply.
+inline bool LeanHugeReads() {
+    static const bool on = [] {
+        const char* p = std::getenv("ISS_TABLE_LEAN");
+        const bool value = p && p[0] == '1';
+        if (value) std::fprintf(stderr, "TABLE_LEAN on: huge read-only bindings keep their full size, "
+                                        "only their first 4 MB resident\n");
+        return value;
+    }();
+    return on;
+}
+inline constexpr u64 LeanPrefixBytes = u64{4} << 20;
+inline u64 LeanThresholdBytes() {
+    static const u64 threshold = [] {
+        const char* p = std::getenv("ISS_TABLE_LEAN_HEAP");
+        const bool heap = p && p[0] == '1';
+        if (heap && LeanHugeReads()) std::fprintf(stderr, "TABLE_LEAN_HEAP on: lean from 512 MB\n");
+        return heap ? u64{512} << 20 : u64{1} << 30;
+    }();
+    return threshold;
+}
+inline bool IsLeanHugeRead(u64 size, bool written) {
+    return !written && LeanHugeReads() && size > LeanThresholdBytes();
+}
 
 class TextureCache;
 class MemoryTracker;
@@ -265,6 +321,9 @@ public:
     [[nodiscard]] VAddr UnifiedBase() const noexcept {
         return unified_base;
     }
+    [[nodiscard]] VAddr UnifiedEnd() const noexcept {
+        return unified_end;
+    }
     /// Whether the GPU copy of the range is current (uploaded, not written by the CPU since,
     /// no unprotected hot page).
     [[nodiscard]] bool IsRegionCpuClean(VAddr address, u64 size) const noexcept;
@@ -332,6 +391,16 @@ public:
     /// the GPU wrote in pages whose GPU state a guest write discarded (write merge). Such memory
     /// must be read and written on the GPU.
     [[nodiscard]] bool HasGpuData(VAddr addr, size_t size);
+    /// ISS_TABLE_LEAN (ported from HayatoG/iss_pc): the arena covering [device_addr, device_addr +
+    /// full_size) (created over both arena pages if needed) with only the first LeanPrefixBytes
+    /// resident and synchronized, for a descriptor of the full size. {nullptr, 0} when that is not
+    /// possible (the caller then binds as before).
+    [[nodiscard]] std::pair<const Buffer*, u64> ObtainLeanHugeRead(VAddr device_addr, u64 full_size,
+                                                                   bool is_texel_buffer);
+    /// ISS_NATIVE_ARENA_PREFAULT / ISS_NATIVE_COMPUTE_PREFAULT (ported from HayatoG/iss_pc): makes
+    /// a range a native pool thread missed resident in its arena (command processor only; false
+    /// when refused: split CP, compute queue, crossing an arena page, or GPU data to read back).
+    bool PrefaultArena(VAddr device_addr, u32 size);
 
     // Native material proof, serial graphics only. Tokens never retain stream copies.
     // Caller supplies an ordinary read-only, unformatted binding and its clamped size.
@@ -362,6 +431,9 @@ public:
     };
     /// Read-only C preflight. Returns empty while a required bind is still pending.
     [[nodiscard]] PublishedArena PeekPublishedArena(VAddr device_addr, u32 size) const;
+    /// iss diagnosis: why PeekPublishedArena fails for the range (0 it does not now, 1 bad
+    /// range, 2 no arena, 3 two arenas, 4 not resident, 5 bind not published).
+    [[nodiscard]] u32 PublishedArenaFailure(VAddr device_addr, u32 size) const;
     struct AscArenaPreflight {
         u64 graphics_tick{};
         u64 mapping_generation{};
@@ -733,7 +805,7 @@ private:
     // physical storage. Cached bindings must switch handles with the live table.
     std::atomic<u64> arena_binding_generation{1};
     std::deque<Buffer> arenas;
-    mutable std::mutex residency_mutex;
+    mutable SrwSharedMutex residency_mutex; // was std::mutex (see SrwSharedMutex)
     std::vector<ArenaBinds> pending_binds;
     iss::g4::SparseResidencyPublication<const Buffer*> residency_publication;
     std::atomic<u64> published_bda_g_tick{};

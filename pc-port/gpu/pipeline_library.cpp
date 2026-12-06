@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <set>
 #include <mutex>
@@ -231,7 +232,7 @@ bool Open(std::span<const u8> profile, const std::filesystem::path& primary) {
         size_t kept_from_cache = 0;
         std::map<u64, u64> cache_variants;
         const auto& assets = manifest.at("assets");
-        if (!assets.is_array() || assets.size() > 50000) throw std::runtime_error("asset count out of bounds");
+        if (!assets.is_array() || assets.size() > 200000) throw std::runtime_error("asset count out of bounds");
         for (const auto& item : assets) {
             if (!packed.empty() && item.at("offset").get<size_t>() != pack_offset)
                 throw std::runtime_error("noncontiguous packed recipes");
@@ -275,6 +276,28 @@ bool Open(std::span<const u8> profile, const std::filesystem::path& primary) {
         }
         snapshot.emplace("profile.bin", std::move(saved_profile));
         files = std::move(snapshot); enabled = true;
+        try {
+            // Which library this cache grew on, so its pipelines can be merged into a later
+            // library (scripts/package_shader_merged_library.py): a session's pipelines that use
+            // library stages name them by the library's own permutation indexes, which only that
+            // library resolves (2026-11-25: such keys were dropped from every merge). One line
+            // per library: the sha256 of its manifest.json, its asset count and its folder.
+            const std::string line = Sha256(manifest_bytes) + " " + std::to_string(assets.size()) +
+                                     " " + root.string() + "\n";
+            const auto stamp = primary / "library-used.txt";
+            std::string seen;
+            {
+                std::ifstream in(stamp, std::ios::binary);
+                seen.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            }
+            if (seen.find(Sha256(manifest_bytes)) == std::string::npos) {
+                std::error_code ec;
+                std::filesystem::create_directories(primary, ec);
+                std::ofstream(stamp, std::ios::binary | std::ios::app) << line;
+            }
+        } catch (const std::exception&) {
+            // Only a merge hint: never a reason to turn the library off.
+        }
         std::fprintf(stderr, "PIPELINE_LIBRARY ready=1 assets=%zu additional_keys=%zu bytes=%zu left_to_cache=%zu prepare_ms=%.3f\n",
                      assets.size(), extra_keys.size(), total, kept_from_cache,
                      double(Common::Perf::NowNs()-started)/1e6);

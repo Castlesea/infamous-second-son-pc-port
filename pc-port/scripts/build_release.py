@@ -143,7 +143,12 @@ def scrub_paths(path):
     return left
 
 
-def build(name):
+def build(name, base=None, recipes=None):
+    global GPU_DLL, PROBE_EXE, RECIPES
+    if base is not None:  # --base: another frozen build (iss-gpu.dll + iss-probe.exe)
+        GPU_DLL, PROBE_EXE = base / 'iss-gpu.dll', base / 'iss-probe.exe'
+    if recipes is not None:  # --recipes: another recipe pack (make_recipes.py output)
+        RECIPES = recipes
     for f in (GPU_DLL, PROBE_EXE, SDL, RECIPES / 'manifest.json'):
         if not f.is_file():
             sys.exit(f'missing {f}')
@@ -174,4 +179,8 @@ def build(name):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--name', default='inFAMOUS-Second-Son-PC-Port-' + time.strftime('%Y%m%d'))
-    build(parser.parse_args().name)
+    parser.add_argument('--base', type=Path, help='folder with iss-gpu.dll and iss-probe.exe '
+                        '(default: ' + str(GPU_DLL.parent.name) + ')')
+    parser.add_argument('--recipes', type=Path, help='recipe pack folder (default: ' + str(RECIPES.parent.name) + ')')
+    args = parser.parse_args()
+    build(args.name, args.base, args.recipes)

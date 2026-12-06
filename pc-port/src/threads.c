@@ -96,8 +96,19 @@ static void destructors(void) {
         if (!called) break;
     }
 }
+// Guest threads carry "guest:<PS4 name>" as their Windows description (2026-12-05), so thread
+// dumps and the sampler (ISS_CP_SAMPLE_THREADS, gpu/freeze_watchdog.cpp) can find them by name.
+void runtime_name_thread(const char *name) {
+    typedef HRESULT (WINAPI *Describe)(HANDLE, PCWSTR);
+    static Describe describe; static int looked;
+    if (!looked) { describe = (Describe)(void (*)(void))GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription"); looked = 1; }
+    if (!describe || !name) return;
+    wchar_t w[80] = L"guest:"; size_t n = wcslen(w);
+    for (size_t i = 0; name[i] && n + 1 < sizeof(w) / sizeof(w[0]); ++i) w[n++] = (wchar_t)(unsigned char)name[i];
+    w[n] = 0; describe(GetCurrentThread(), w);
+}
 static DWORD WINAPI start(void *arg) {
-    Thread *t = arg; current = t; runtime_tls_attach(); runtime_set_thread_handle(t);
+    Thread *t = arg; current = t; runtime_name_thread(t->name); runtime_tls_attach(); runtime_set_thread_handle(t);
     t->result = t->entry(t->arg); destructors(); runtime_tls_detach(); return 0;
 }
 static int32_t GUEST_ABI create(Thread **out, Attribute **attr, Entry entry, void *arg, const char *name) {

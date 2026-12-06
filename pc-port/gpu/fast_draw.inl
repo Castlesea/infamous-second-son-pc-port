@@ -53,10 +53,19 @@ struct EngineDrawStats {
     u64 total{};
 };
 static EngineDrawStats g_engine_stats;
+static u64 g_technique_current{}; ///< ISS_TECHNIQUE_COST: the hooked call's technique, 0 outside
+void EngineTechniqueReset() {
+    g_technique_current = 0;
+}
 void EngineMarker(const u32* payload) {
     const u32 kind = payload[0] & 0xFF;
     u64 v[4];
     std::memcpy(v, payload + 1, sizeof(v));
+    if (kind == 5) { // ItemEnd (ISS_NATIVE_ITEM_RANGES / ISS_TECHNIQUE_COST)
+        g_technique_current = 0;
+        return;
+    }
+    g_technique_current = v[0];
     static const bool technique_census = [] {
         const char* value = std::getenv("ISS_ENGINE_TECHNIQUE_CENSUS");
         return value && value[0] == '1';

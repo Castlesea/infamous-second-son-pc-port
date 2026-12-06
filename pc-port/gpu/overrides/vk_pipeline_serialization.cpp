@@ -55,6 +55,12 @@ std::atomic<int> g_preload_phase{0};
 std::atomic<unsigned> g_preload_total{0};
 }
 
+namespace Storage {
+bool LooseCache();
+bool BlobStored(BlobType type, const std::string& name);
+std::string GenerationTag();
+} // namespace Storage
+
 namespace Vulkan {
 
 std::optional<std::vector<u32>> RegenerateRecipeSpirv(const Shader::Profile& profile,
@@ -87,6 +93,20 @@ std::vector<u64> recipe_verified;
 bool g_stage_from_library = false;
 std::unordered_set<u64> g_library_programs;
 u32 g_library_stages_left = 0, g_cache_stages_left = 0;
+u32 g_played_stages_kept = 0; // cache permutations of library programs (LoadPipelineStage)
+
+/// The parts of a program's Info its permutations are compiled against (the resource lists and
+/// the SRT walker), not the user data of the draw it was last bound for.
+std::vector<u8> ProgramInfoBytes(const Shader::Info& info) {
+    Serialization::Archive ar{};
+    Serialization::Writer w{ar};
+    w.Write(&info, sizeof(Shader::InfoPersistent));
+    info.srt_info.Serialize(ar);
+    return ar.TakeOff();
+}
+bool SameProgramInfo(const Shader::Info& a, const Shader::Info& b) {
+    return ProgramInfoBytes(a) == ProgramInfoBytes(b);
+}
 } // Anonymous namespace
 
 void SetComputeShaderVariant(u32 variant) {
@@ -135,6 +155,14 @@ void RegisterShaderMeta(const Shader::Info& info,
                         const std::optional<Shader::Gcn::FetchShaderData>& fetch_shader_data,
                         const Shader::StageSpecialization& spec, size_t perm_hash,
                         size_t perm_idx) {
+    static const bool diag = [] {
+        const char* p = std::getenv("ISS_PRELOAD_DIAG");
+        return p && p[0] == '1';
+    }();
+    if (diag)
+        std::fprintf(stderr, "SAVE_STAGE pgm=%llx perm=%zu opened=%d\n",
+                     (unsigned long long)info.pgm_hash, perm_idx,
+                     int(Storage::DataBase::Instance().IsOpened()));
     if (!Storage::DataBase::Instance().IsOpened()) {
         return;
     }
@@ -153,6 +181,43 @@ void RegisterShaderMeta(const Shader::Info& info,
 
     Storage::DataBase::Instance().Save(Storage::BlobType::ShaderMeta,
                                        fmt::format("{:#018x}", perm_hash), ar.TakeOff());
+}
+
+/// Played permutations (2026-12-05). A permutation made in play used to take the program's next
+/// index, the same one each session (the previous session's were dropped at preload), so its
+/// metadata and SPIR-V overwrote another specialization's while that one's pipelines stayed: kept
+/// at preload, those made pipelines the driver refused and an access violation (runs kp1-kp3).
+/// Now a new permutation takes an index no stored metadata has (FreePermutationIndex) and is
+/// marked (MarkPlayedPermutation); the preload keeps only marked ones.
+bool PlayedPermutationsOn() {
+    static const bool on = [] {
+        const char* p = std::getenv("ISS_PRELOAD_KEEP_PLAYED");
+        return !(p && p[0] == '0') && Storage::LooseCache();
+    }();
+    return on;
+}
+static std::string PlayedMarkerName(u64 perm_hash) {
+    return fmt::format("played_{}_{:#018x}", Storage::GenerationTag(), perm_hash);
+}
+size_t FreePermutationIndex(u64 pgm_hash, size_t from) {
+    if (!PlayedPermutationsOn() || !Storage::DataBase::Instance().IsOpened()) return from;
+    std::vector<u8> bytes;
+    for (size_t idx = from; idx < from + 4096; ++idx) {
+        const auto name = fmt::format("{:#018x}", HashCombine(pgm_hash, u64{idx}));
+        bytes.clear();
+        if (!Storage::BlobStored(Storage::BlobType::ShaderMeta, name) &&
+            !iss::pipeline_library::Read(name + ".meta", bytes))
+            return idx;
+    }
+    return from;
+}
+void MarkPlayedPermutation(u64 perm_hash) {
+    if (!PlayedPermutationsOn()) return;
+    Storage::DataBase::Instance().Save(Storage::BlobType::ShaderProfile,
+                                       PlayedMarkerName(perm_hash), std::vector<u8>{1});
+}
+static bool IsPlayedPermutation(u64 perm_hash) {
+    return Storage::BlobStored(Storage::BlobType::ShaderProfile, PlayedMarkerName(perm_hash));
 }
 
 void RegisterShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx) {
@@ -370,20 +435,66 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage, 
                     expected_hash);
         return false;
     }
+    bool played_kept = false; // a cache permutation of a library program, kept (below)
     {
         // A program of the other source (see g_library_programs): before any SPIR-V of this
         // stage is made or stored.
         std::unique_lock lock{program_cache_mutex};
-        if ((program_cache.count(program->info.pgm_hash) != 0) &&
+        const auto owner_it = program_cache.find(program->info.pgm_hash);
+        if (owner_it != program_cache.end() &&
             g_library_programs.contains(program->info.pgm_hash) != g_stage_from_library) {
-            ++(g_stage_from_library ? g_library_stages_left : g_cache_stages_left);
-            return false;
+            // ISS_PRELOAD_DIAG=1 (2026-12-05): which stages a mixed program drops at preload.
+            static const bool diag = [] {
+                const char* p = std::getenv("ISS_PRELOAD_DIAG");
+                return p && p[0] == '1';
+            }();
+            // A permutation made in play for a library program is saved to the cache (the
+            // library is read-only), and was dropped here at every later preload: the same
+            // pipelines compiled again each session (2026-12-05). It is kept when it is one of
+            // that program's own: its slot is free (no library meta has this hash, or the stage
+            // would have come from the library), it was made with the same Info, the owner's, and
+            // it is marked played (made at a free index: see FreePermutationIndex; an unmarked one
+            // may hold another specialization than its pipelines were made with).
+            // ISS_PRELOAD_KEEP_PLAYED=0 drops it as before.
+            const auto& owner = *owner_it->second;
+            const bool slot_free =
+                perm_idx >= owner.modules.size() || !owner.modules[perm_idx].module;
+            const bool marked = !g_stage_from_library && IsPlayedPermutation(expected_hash);
+            const bool kept = PlayedPermutationsOn() && marked && slot_free &&
+                              SameProgramInfo(owner.info, program->info);
+            if (diag)
+                std::fprintf(stderr,
+                             "PRELOAD_STAGE_%s pgm=%llx perm=%zu from_library=%d slot_free=%d "
+                             "marked=%d\n",
+                             kept ? "KEEP" : "DROP", (unsigned long long)program->info.pgm_hash,
+                             perm_idx, int(g_stage_from_library), int(slot_free), int(marked));
+            if (!kept) {
+                ++(g_stage_from_library ? g_library_stages_left : g_cache_stages_left);
+                return false;
+            }
+            ++g_played_stages_kept;
+            played_kept = true;
         }
     }
 
     std::vector<u32> spv{};
     std::vector<u8> bytes;
-    if (iss::pipeline_library::Read(fmt::format("{:#018x}_{}.spv", program->info.pgm_hash, perm_idx), bytes)) {
+    // A kept played permutation has its own SPIR-V in the cache: the library can hold a file of
+    // the same name from another lineage (another specialization at that index), and that one
+    // made pipelines the driver refused (ErrorInitializationFailed, run kp1 2026-12-05).
+    if (played_kept)
+        Storage::DataBase::Instance().Load(Storage::BlobType::ShaderBinary,
+                                           fmt::format("{:#018x}_{}", program->info.pgm_hash, perm_idx), spv);
+    if (played_kept) {
+        if (spv.empty()) return false;
+        if (std::getenv("ISS_PRELOAD_DIAG") &&
+            iss::pipeline_library::Read(
+                fmt::format("{:#018x}_{}.spv", program->info.pgm_hash, perm_idx), bytes))
+            std::fprintf(stderr, "PRELOAD_KEEP_LIBSPV pgm=%llx perm=%zu same=%d\n",
+                         (unsigned long long)program->info.pgm_hash, perm_idx,
+                         int(bytes.size() == spv.size() * sizeof(u32) &&
+                             std::memcmp(bytes.data(), spv.data(), bytes.size()) == 0));
+    } else if (iss::pipeline_library::Read(fmt::format("{:#018x}_{}.spv", program->info.pgm_hash, perm_idx), bytes)) {
         spv.resize(bytes.size() / sizeof(u32));
         std::memcpy(spv.data(), bytes.data(), bytes.size());
     } else {
@@ -725,8 +836,9 @@ void PipelineCache::WarmUp() {
     LOG_INFO(Render, "Preloaded {} pipelines", num_pipelines);
     if (library_ready)
         std::fprintf(stderr, "PIPELINE_LIBRARY programs=%zu library_stages_left_to_cache=%u "
-                     "cache_stages_left_to_library=%u\n", g_library_programs.size(),
-                     g_library_stages_left, g_cache_stages_left);
+                     "cache_stages_left_to_library=%u played_stages_kept=%u\n",
+                     g_library_programs.size(), g_library_stages_left, g_cache_stages_left,
+                     g_played_stages_kept);
     for (int stage = 0; stage < 6; ++stage) {
         const auto& st = recipe_stats[stage];
         if (st.made + st.matched + st.mismatched + st.failed + st.recovered == 0) continue;

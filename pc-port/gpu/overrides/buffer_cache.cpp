@@ -11,7 +11,9 @@
 #include <bit>
 #include <execution>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <deque>
 #include <cstdlib>
 #include <functional>
 #include <intrin.h>
@@ -102,6 +104,303 @@ void ParallelGuestCopy(Core::MemoryManager* memory, VAddr source, u8* dest, u64 
     std::for_each(std::execution::par, chunks.begin(), chunks.end(), [&](u64 offset) {
         memory->CopySparseMemory(source + offset, dest + offset, std::min(Chunk, bytes - offset));
     });
+}
+
+struct GuestCopyRange {
+    VAddr source;
+    u8* dest;
+    u64 bytes;
+};
+
+// Several guest ranges into staging memory, split into 4 MB chunks over all the cores together
+// (ParallelGuestCopy parallelizes one range, and only one of 8 MB or more).
+void ParallelGuestCopyRanges(Core::MemoryManager* memory, const std::vector<GuestCopyRange>& ranges) {
+    constexpr u64 Chunk = 4ull << 20;
+    u64 total = 0;
+    for (const auto& r : ranges) total += r.bytes;
+    static const bool enabled = [] {
+        const char* p = std::getenv("ISS_PARALLEL_UPLOAD_COPY");
+        return !p || p[0] != '0';
+    }();
+    if (!enabled || total < 2 * Chunk) {
+        for (const auto& r : ranges) memory->CopySparseMemory(r.source, r.dest, r.bytes);
+        return;
+    }
+    std::vector<GuestCopyRange> chunks;
+    chunks.reserve(total / Chunk + ranges.size());
+    for (const auto& r : ranges) {
+        for (u64 offset = 0; offset < r.bytes; offset += Chunk) {
+            chunks.push_back({r.source + offset, r.dest + offset, std::min(Chunk, r.bytes - offset)});
+        }
+    }
+    std::for_each(std::execution::par, chunks.begin(), chunks.end(), [&](const GuestCopyRange& c) {
+        memory->CopySparseMemory(c.source, c.dest, c.bytes);
+    });
+}
+
+// ISS_READBACK_SUBMIT_THREAD=1 (default off): the readback queue's vkQueueSubmit runs on a thread
+// of its own instead of the command processor. The copies are recorded and the semaphore tick is
+// taken on the caller (CP) thread as before, in the same order; only the driver call moves. Why:
+// in the city's 5k+ draw frames 3.2% of the CP's stack samples sit inside that one vkQueueSubmit
+// (return address ReadbackQueue::Submit+0x2bf, run cps2 2026-12-05), ~0.3 ms per submission for
+// ~2 submissions a frame, while the CP is the frame's limit. Nothing waits on the readback
+// semaphore on the GPU; host waits on its ticks first wait for the submission (EnsureSubmitted).
+struct ReadbackSubmitWork {
+    vk::CommandBuffer cmdbuf;
+    vk::Semaphore signal_semaphore;
+    u64 signal_tick{};
+    std::array<vk::Semaphore, 4> wait_semaphores{};
+    std::array<u64, 4> wait_ticks{};
+    u32 num_waits{};
+    u64 enqueue_ns{};
+};
+
+/// Submission timing (both modes): printed as READBACK_SUBMIT every 15 s.
+struct ReadbackSubmitStats {
+    std::atomic<u64> submits{}, caller_ns{}, driver_ns{}, driver_max_ns{}, handoff_ns{},
+        handoff_max_ns{}, ensure_waits{}, ensure_wait_ns{};
+    std::atomic<u64> last_print_ns{};
+    static void Max(std::atomic<u64>& slot, u64 value) {
+        u64 old = slot.load(std::memory_order_relaxed);
+        while (value > old && !slot.compare_exchange_weak(old, value, std::memory_order_relaxed)) {
+        }
+    }
+    void MaybePrint(bool worker) {
+        const u64 now = Common::Perf::NowNs();
+        u64 last = last_print_ns.load(std::memory_order_relaxed);
+        if (last == 0) {
+            last_print_ns.compare_exchange_strong(last, now, std::memory_order_relaxed);
+            return;
+        }
+        if (now - last < 15'000'000'000ULL ||
+            !last_print_ns.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
+            return;
+        }
+        const u64 n = submits.exchange(0, std::memory_order_relaxed);
+        const u64 caller = caller_ns.exchange(0, std::memory_order_relaxed);
+        const u64 driver = driver_ns.exchange(0, std::memory_order_relaxed);
+        const u64 driver_max = driver_max_ns.exchange(0, std::memory_order_relaxed);
+        const u64 handoff = handoff_ns.exchange(0, std::memory_order_relaxed);
+        const u64 handoff_max = handoff_max_ns.exchange(0, std::memory_order_relaxed);
+        const u64 waits = ensure_waits.exchange(0, std::memory_order_relaxed);
+        const u64 wait_ns = ensure_wait_ns.exchange(0, std::memory_order_relaxed);
+        const double d = n ? static_cast<double>(n) : 1.0;
+        // cp_ms_per_s: time the caller (the command processor) spent in Submit per second.
+        std::fprintf(stderr,
+                     "READBACK_SUBMIT thread=%s window_s=%.1f submits=%llu cp_us/submit=%.1f "
+                     "cp_ms_per_s=%.2f driver_us/submit=%.1f driver_max_us=%.0f "
+                     "handoff_us/submit=%.1f handoff_max_us=%.0f host_waits_for_submit=%llu "
+                     "(%.2f ms)\n",
+                     worker ? "on" : "off", (now - last) / 1e9,
+                     static_cast<unsigned long long>(n), caller / 1e3 / d,
+                     caller / 1e6 / ((now - last) / 1e9), driver / 1e3 / d, driver_max / 1e3,
+                     handoff / 1e3 / d, handoff_max / 1e3, static_cast<unsigned long long>(waits),
+                     wait_ns / 1e6);
+    }
+};
+ReadbackSubmitStats g_readback_submit_stats;
+
+class ReadbackSubmitWorker {
+public:
+    explicit ReadbackSubmitWorker(const Vulkan::Instance& instance_) : instance{instance_} {
+        thread = std::jthread([this](std::stop_token stoken) { Run(stoken); });
+    }
+    ~ReadbackSubmitWorker() {
+        // Every queued submission goes out first (Run drains the queue before it stops).
+        thread.request_stop();
+        cv.notify_all();
+        if (thread.joinable()) {
+            thread.join();
+        }
+    }
+
+    /// Called with the order of the ticks: the caller holds order_mutex from NextTick to here.
+    void Push(ReadbackSubmitWork&& work) {
+        {
+            std::scoped_lock lk{mutex};
+            queue.push_back(std::move(work));
+        }
+        cv.notify_one();
+    }
+
+    /// Blocks until the submission signaling `tick` has been handed to the driver.
+    void EnsureSubmitted(u64 tick) {
+        if (submitted.load(std::memory_order_acquire) >= tick) {
+            return;
+        }
+        const u64 start = Common::Perf::NowNs();
+        std::unique_lock lk{mutex};
+        submitted_cv.wait(lk, [&] { return submitted.load(std::memory_order_acquire) >= tick; });
+        g_readback_submit_stats.ensure_waits.fetch_add(1, std::memory_order_relaxed);
+        g_readback_submit_stats.ensure_wait_ns.fetch_add(Common::Perf::NowNs() - start,
+                                                         std::memory_order_relaxed);
+    }
+
+    std::mutex order_mutex; ///< NextTick + Push in one order (timeline signals must increase).
+
+private:
+    void Run(std::stop_token stoken) {
+        Common::SetCurrentThreadName("shadPS4:GpuReadbackSubmit");
+        while (true) {
+            ReadbackSubmitWork work;
+            {
+                std::unique_lock lk{mutex};
+                cv.wait(lk, stoken, [this] { return !queue.empty(); });
+                if (queue.empty()) {
+                    if (stoken.stop_requested()) {
+                        return;
+                    }
+                    continue;
+                }
+                work = queue.front();
+                queue.pop_front();
+            }
+            const u64 handoff = Common::Perf::NowNs() - work.enqueue_ns;
+            g_readback_submit_stats.handoff_ns.fetch_add(handoff, std::memory_order_relaxed);
+            ReadbackSubmitStats::Max(g_readback_submit_stats.handoff_max_ns, handoff);
+            Submit(instance, work);
+            {
+                std::scoped_lock lk{mutex};
+                submitted.store(work.signal_tick, std::memory_order_release);
+            }
+            submitted_cv.notify_all();
+        }
+    }
+
+public:
+    /// The driver call, on whichever thread submits.
+    static void Submit(const Vulkan::Instance& instance, const ReadbackSubmitWork& work) {
+        const u64 start = Common::Perf::NowNs();
+        std::array<vk::PipelineStageFlags, 4> wait_stages;
+        wait_stages.fill(vk::PipelineStageFlagBits::eTransfer);
+        const vk::TimelineSemaphoreSubmitInfo timeline_si = {
+            .waitSemaphoreValueCount = work.num_waits,
+            .pWaitSemaphoreValues = work.wait_ticks.data(),
+            .signalSemaphoreValueCount = 1,
+            .pSignalSemaphoreValues = &work.signal_tick,
+        };
+        const vk::Semaphore signal_semaphore = work.signal_semaphore;
+        const vk::SubmitInfo submit_info = {
+            .pNext = &timeline_si,
+            .waitSemaphoreCount = work.num_waits,
+            .pWaitSemaphores = work.wait_semaphores.data(),
+            .pWaitDstStageMask = wait_stages.data(),
+            .commandBufferCount = 1,
+            .pCommandBuffers = &work.cmdbuf,
+            .signalSemaphoreCount = 1,
+            .pSignalSemaphores = &signal_semaphore,
+        };
+        const auto result = instance.GetReadbackQueue().submit(submit_info);
+        if (result == vk::Result::eErrorDeviceLost) {
+            Vulkan::GpuCrashDiag::ReportDeviceLost(instance, "readback submit");
+        }
+        ASSERT_MSG(result == vk::Result::eSuccess, "Readback submit failed: {}",
+                   vk::to_string(result));
+        const u64 elapsed = Common::Perf::NowNs() - start;
+        g_readback_submit_stats.driver_ns.fetch_add(elapsed, std::memory_order_relaxed);
+        ReadbackSubmitStats::Max(g_readback_submit_stats.driver_max_ns, elapsed);
+    }
+
+private:
+    const Vulkan::Instance& instance;
+    std::mutex mutex;
+    std::condition_variable_any cv;
+    std::condition_variable submitted_cv;
+    std::deque<ReadbackSubmitWork> queue;
+    std::atomic<u64> submitted{0};
+    std::jthread thread; // Last: stopped and joined in the destructor before the rest goes.
+};
+
+/// The worker of the (single) readback queue when ISS_READBACK_SUBMIT_THREAD=1, else null.
+std::atomic<ReadbackSubmitWorker*> g_readback_submit_worker{};
+
+/// ISS_READBACK_SUBMIT_THREAD: a host wait for a readback queue tick first waits until its
+/// submission is handed to the driver (no-op without the worker or for another semaphore).
+void EnsureReadbackSubmitted(const Vulkan::Semaphore* readback_semaphore,
+                             const Vulkan::Semaphore* semaphore, u64 tick) {
+    if (semaphore == nullptr || semaphore != readback_semaphore) {
+        return;
+    }
+    if (auto* worker = g_readback_submit_worker.load(std::memory_order_acquire)) {
+        worker->EnsureSubmitted(tick);
+    }
+}
+
+bool ReadbackSubmitThreadRequested() {
+    static const bool enabled = [] {
+        const char* p = std::getenv("ISS_READBACK_SUBMIT_THREAD");
+        return p && p[0] == '1';
+    }();
+    return enabled;
+}
+
+// ISS_READBACK_SITES=1 (diagnostic, default off): guest readbacks (ReadMemory) per 256-byte block
+// of the game's code that faulted, with the time the guest thread spent in them, printed every
+// 15 s as READBACK_SITES (top 8 by time). Offsets are eboot offsets (IDA, base 0).
+struct ReadbackSiteStat {
+    u64 block{};
+    u64 reads{};
+    u64 ns{};
+    u64 max_ns{};
+    u64 bytes{};
+};
+bool ReadbackSitesEnabled() {
+    static const bool enabled = [] {
+        const char* p = std::getenv("ISS_READBACK_SITES");
+        const bool on = p && p[0] == '1';
+        std::fprintf(stderr, "READBACK_SITES %s\n", on ? "on" : "off");
+        return on;
+    }();
+    return enabled;
+}
+void NoteReadbackSite(u64 guest_rip, u64 size, u64 ns) {
+    static std::mutex mutex;
+    static std::array<ReadbackSiteStat, 32> sites{};
+    static u64 window_start = 0;
+    const u64 base = MemoryPatcher::g_eboot_address;
+    // Bit 63 marks a rip outside the eboot (or unknown: 0).
+    const u64 block = guest_rip == 0 ? (1ULL << 63)
+                      : (base != 0 && guest_rip >= base) ? ((guest_rip - base) & ~u64{0xFF})
+                                                         : ((1ULL << 63) | (guest_rip & ~u64{0xFF}));
+    const u64 now = Common::Perf::NowNs();
+    std::scoped_lock lk{mutex};
+    if (window_start == 0) {
+        window_start = now;
+    }
+    ReadbackSiteStat* slot = nullptr;
+    for (auto& s : sites) {
+        if (s.reads != 0 && s.block == block) {
+            slot = &s;
+            break;
+        }
+    }
+    if (!slot) {
+        // A free slot, else the one with the least time (the table is a top list).
+        slot = &*std::ranges::min_element(sites, {}, [](const ReadbackSiteStat& s) {
+            return s.reads == 0 ? 0 : s.ns + 1;
+        });
+        *slot = ReadbackSiteStat{.block = block};
+    }
+    ++slot->reads;
+    slot->ns += ns;
+    slot->max_ns = std::max(slot->max_ns, ns);
+    slot->bytes += size;
+    if (now - window_start < 15'000'000'000ULL) {
+        return;
+    }
+    std::array<ReadbackSiteStat, 32> sorted = sites;
+    std::ranges::sort(sorted, std::greater{}, &ReadbackSiteStat::ns);
+    std::string line = fmt::format("READBACK_SITES window_s={:.1f}", (now - window_start) / 1e9);
+    for (size_t i = 0; i < 8 && sorted[i].reads != 0; ++i) {
+        const auto& s = sorted[i];
+        line += (s.block >> 63) ? fmt::format(" | other:0x{:x}", s.block & ~(1ULL << 63))
+                                : fmt::format(" | eboot+0x{:x}", s.block);
+        line += fmt::format(" reads={} ms={:.1f} max_ms={:.2f} bytes={}", s.reads, s.ns / 1e6,
+                            s.max_ns / 1e6, s.bytes);
+    }
+    std::fprintf(stderr, "%s\n", line.c_str());
+    sites = {};
+    window_start = now;
 }
 
 bool SmallReadMemoEnabled() {
@@ -502,6 +801,8 @@ BufferCache::G4FeedbackCopy BufferCache::EnqueueG4FeedbackCopy(
                                                           std::span{waits.data(), wait_count});
         // Every waited producer has already been handed to the driver. This wait
         // cannot require G or C to advance PM4 or submit another command buffer.
+        EnsureReadbackSubmitted(&readback_queue->Semaphore(), &readback_queue->Semaphore(),
+                                readback_tick);
         readback_queue->Semaphore().Wait(readback_tick);
         staging.Invalidate();
         std::array<u8, 8> bytes{};
@@ -719,6 +1020,15 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
         LOG_INFO(Render_Vulkan, "Prewarmed two 256 MiB upload buffers in {:.3f} ms",
                  (Common::Perf::NowNs() - start_ns) / 1'000'000.0);
     }
+    // ISS_PREWARM_DOWNLOAD_RING=1 (test switch, default off; vk_staging_buffer_pool.cpp
+    // PrewarmRing): the download ring's blocks made now, not by the first in-play readback.
+    if (const char* prewarm = std::getenv("ISS_PREWARM_DOWNLOAD_RING");
+        prewarm && prewarm[0] == '1') {
+        const u64 start_ns = Common::Perf::NowNs();
+        const size_t blocks = staging_pool.PrewarmRing(MemoryType::HostCached);
+        std::fprintf(stderr, "PREWARM_DOWNLOAD_RING blocks=%zu ms=%.3f\n", blocks,
+                     (Common::Perf::NowNs() - start_ns) / 1'000'000.0);
+    }
 }
 
 BufferCache::~BufferCache() {
@@ -835,14 +1145,36 @@ void UploadWorker::ExecuteQueued() {
 }
 
 BufferCache::ReadbackQueue::ReadbackQueue(const Vulkan::Instance& instance_)
-    : instance{instance_}, semaphore{instance_}, command_pool{instance_, &semaphore} {}
+    : instance{instance_}, semaphore{instance_}, command_pool{instance_, &semaphore} {
+    bool worker = false;
+    if (ReadbackSubmitThreadRequested()) {
+        // One readback queue in the process: a second one (never seen) submits directly.
+        ReadbackSubmitWorker* expected = nullptr;
+        auto* created = new ReadbackSubmitWorker(instance);
+        worker = g_readback_submit_worker.compare_exchange_strong(expected, created);
+        if (!worker) {
+            delete created;
+        }
+    }
+    std::fprintf(stderr, "READBACK_SUBMIT_THREAD %s\n", worker ? "on" : "off");
+}
 
 BufferCache::ReadbackQueue::~ReadbackQueue() {
+    // Queued submissions go out before the queue is drained (the worker drains, then stops).
+    delete g_readback_submit_worker.exchange(nullptr);
     // The command buffers and download buffers must not be in use anymore.
     std::ignore = instance.GetReadbackQueue().waitIdle();
 }
 
 u64 BufferCache::ReadbackQueue::Submit(std::span<const Job> jobs, std::span<const Wait> waits) {
+    const u64 caller_start = Common::Perf::NowNs();
+    ReadbackSubmitWorker* const worker = g_readback_submit_worker.load(std::memory_order_acquire);
+    // With the worker, the tick order and the queue order must be the same (signals of a
+    // timeline semaphore increase): NextTick and Push under one lock.
+    std::unique_lock<std::mutex> order_lock;
+    if (worker) {
+        order_lock = std::unique_lock{worker->order_mutex};
+    }
     // Committed with the tick the submission below signals.
     const vk::CommandBuffer cmdbuf = command_pool.Commit();
     Vulkan::Check(cmdbuf.begin(vk::CommandBufferBeginInfo{
@@ -864,45 +1196,33 @@ u64 BufferCache::ReadbackQueue::Submit(std::span<const Job> jobs, std::span<cons
     });
     Vulkan::Check(cmdbuf.end());
 
-    const u64 signal_tick = semaphore.NextTick();
-    const vk::Semaphore signal_semaphore = semaphore.Handle();
     // The waits make the writes of the submissions up to their ticks available and visible to
-    // the copies.
-    std::array<vk::Semaphore, 4> wait_semaphores;
-    std::array<u64, 4> wait_ticks;
-    std::array<vk::PipelineStageFlags, 4> wait_stages;
-    u32 num_waits = 0;
+    // the copies. Copied by value: the caller's span is a temporary.
+    ReadbackSubmitWork work{
+        .cmdbuf = cmdbuf,
+        .signal_semaphore = semaphore.Handle(),
+        .signal_tick = semaphore.NextTick(),
+    };
     for (const Wait& wait : waits) {
-        if (wait.tick == 0 || num_waits == wait_semaphores.size()) {
+        if (wait.tick == 0 || work.num_waits == work.wait_semaphores.size()) {
             continue;
         }
-        wait_semaphores[num_waits] = wait.semaphore;
-        wait_ticks[num_waits] = wait.tick;
-        wait_stages[num_waits++] = vk::PipelineStageFlagBits::eTransfer;
+        work.wait_semaphores[work.num_waits] = wait.semaphore;
+        work.wait_ticks[work.num_waits++] = wait.tick;
     }
-    const vk::TimelineSemaphoreSubmitInfo timeline_si = {
-        .waitSemaphoreValueCount = num_waits,
-        .pWaitSemaphoreValues = wait_ticks.data(),
-        .signalSemaphoreValueCount = 1,
-        .pSignalSemaphoreValues = &signal_tick,
-    };
-    const vk::SubmitInfo submit_info = {
-        .pNext = &timeline_si,
-        .waitSemaphoreCount = num_waits,
-        .pWaitSemaphores = wait_semaphores.data(),
-        .pWaitDstStageMask = wait_stages.data(),
-        .commandBufferCount = 1,
-        .pCommandBuffers = &cmdbuf,
-        .signalSemaphoreCount = 1,
-        .pSignalSemaphores = &signal_semaphore,
-    };
-    const auto result = instance.GetReadbackQueue().submit(submit_info);
-    if (result == vk::Result::eErrorDeviceLost) {
-        Vulkan::GpuCrashDiag::ReportDeviceLost(instance, "readback submit");
+    const u64 signal_tick = work.signal_tick;
+    if (worker) {
+        work.enqueue_ns = Common::Perf::NowNs();
+        worker->Push(std::move(work));
+        order_lock.unlock();
+    } else {
+        ReadbackSubmitWorker::Submit(instance, work);
     }
-    ASSERT_MSG(result == vk::Result::eSuccess, "Readback submit failed: {}",
-               vk::to_string(result));
     Common::Perf::Add(Common::Perf::ReadbackQueueSubmits);
+    g_readback_submit_stats.submits.fetch_add(1, std::memory_order_relaxed);
+    g_readback_submit_stats.caller_ns.fetch_add(Common::Perf::NowNs() - caller_start,
+                                                std::memory_order_relaxed);
+    g_readback_submit_stats.MaybePrint(worker != nullptr);
     return signal_tick;
 }
 
@@ -1482,6 +1802,9 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
                                                   (assume_locks ? 2U : 0U)});
     }
     SCOPE_EXIT {
+        if (ReadbackSitesEnabled()) [[unlikely]] {
+            NoteReadbackSite(guest_rip, size, Common::Perf::NowNs() - request_ns);
+        }
         if(trace_id)iss::timeline::Emit("readback_end",reinterpret_cast<u64>(this),trace_id,
             device_addr,size,guest_rip,0,Common::Perf::NowNs()-request_ns);
         if (ReadbackDiagEnabled()) {
@@ -1589,6 +1912,31 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
                 // synchronously so the request completes instead of faulting again.
                 trace_retry = true;
                 Common::Perf::Add(Common::Perf::ReadbackAsyncRetries);
+                // ISS_READBACK_RETRY_ASYNC=1 (test switch, default off, 2026-12-05,
+                // docs/engasgos-restantes-20261205.md): the synchronous download waits for the
+                // whole GPU on the command processor (Scheduler::Finish, ~4-6 ms of CP in the
+                // retry frames of the 12-05 runs). Instead, while the rounds last, a new
+                // asynchronous download of the window is started and this guest thread waits
+                // for it (the loop goes on: the data is written, the region checked again).
+                // The last round still falls back to the synchronous download.
+                static const bool retry_async = [] {
+                    const char* p = std::getenv("ISS_READBACK_RETRY_ASYNC");
+                    const bool on = p && p[0] == '1';
+                    std::fprintf(stderr, "READBACK_RETRY_ASYNC %s\n", on ? "on" : "off");
+                    return on;
+                }();
+                if (retry_async && may_wait) {
+                    Vulkan::Semaphore* retry_semaphore = nullptr;
+                    const u64 retry_tick =
+                        BeginReadback(device_addr, size, is_write, retry_semaphore);
+                    if (retry_tick != 0) {
+                        next_tick = retry_tick;
+                        next_semaphore = retry_semaphore;
+                        return;
+                    }
+                    // Nothing recorded while the region is still GPU modified: the synchronous
+                    // download below, as before (never leave the loop with the data missing).
+                }
                 ReadbackSync(device_addr, size, is_write);
             });
             if (next_tick == 0) {
@@ -1622,6 +1970,8 @@ void BufferCache::WaitReadback(VAddr device_addr, Vulkan::Semaphore* semaphore, 
                          semaphore == &readback_queue->Semaphore() ? 1U : 0U});
     // A readback takes milliseconds: one still waiting after seconds is reported once (hang
     // diagnostics), then the wait goes on.
+    EnsureReadbackSubmitted(readback_queue ? &readback_queue->Semaphore() : nullptr, semaphore,
+                            tick);
     if (!semaphore->WaitFor(tick, 2'000'000'000ULL)) {
         const bool on_queue = readback_queue && semaphore == &readback_queue->Semaphore();
         LOG_WARNING(Render_Vulkan,
@@ -2366,6 +2716,8 @@ void BufferCache::CompleteReadbacks(bool wait) {
             if (!IsReadbackDone(readback.on_readback_queue, readback.tick)) {
                 const u64 sync_start = Common::Perf::NowNs();
                 if (readback.on_readback_queue) {
+                    EnsureReadbackSubmitted(&readback_queue->Semaphore(),
+                                            &readback_queue->Semaphore(), readback.tick);
                     readback_queue->Semaphore().Wait(readback.tick);
                 } else {
                     scheduler.Wait(readback.tick);
@@ -2983,6 +3335,41 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
     }
     const auto staging = staging_pool.Request(size, VideoCore::MemoryType::HostUncached,
                                               instance.StorageMinAlignment());
+    // iss BEGIN phase 3 (2026-12-05) ISS_IMAGE_UPLOAD_PARALLEL=1 (default off): the guest copy of
+    // an image of 2 MB or more split in 1 MB chunks over the parallel algorithms' threads. The
+    // city's streaming frames upload 3 images of 5.5 MB (17.4 MB, ~1.2 ms of one thread on the
+    // command processor, cps2 samples 2026-12-05); ParallelGuestCopy only splits 8 MB or more.
+    static const bool parallel_image_copy = [] {
+        // Off by default: 3 clean A/B pairs on 2026-12-06 (iu0/iu1) were neutral (84.3 vs 84.8 FPS,
+        // 12 vs 13 frames over 33 ms). ISS_IMAGE_UPLOAD_PARALLEL=1 turns it on.
+        const char* p = std::getenv("ISS_IMAGE_UPLOAD_PARALLEL");
+        const bool on = p && p[0] == '1';
+        if (on) std::fprintf(stderr, "IMAGE_UPLOAD_PARALLEL on (images >= 2 MB, 1 MB chunks)\n");
+        return on;
+    }();
+    if (parallel_image_copy && staging.size >= (2ull << 20)) {
+        constexpr u64 Chunk = 1ull << 20;
+        const u64 bytes = staging.size;
+        const u64 t0 = Common::Perf::NowNs();
+        std::vector<u64> chunks((bytes + Chunk - 1) / Chunk);
+        for (u64 i = 0; i < chunks.size(); ++i) chunks[i] = i * Chunk;
+        u8* const dest = staging.mapped;
+        std::for_each(std::execution::par, chunks.begin(), chunks.end(), [&](u64 offset) {
+            memory->CopySparseMemory(device_addr + offset, dest + offset,
+                                     std::min(Chunk, bytes - offset));
+        });
+        static std::atomic<u64> copies{0}, copied{0}, copy_ns{0};
+        copied.fetch_add(bytes, std::memory_order_relaxed);
+        copy_ns.fetch_add(Common::Perf::NowNs() - t0, std::memory_order_relaxed);
+        if (const u64 n = copies.fetch_add(1, std::memory_order_relaxed) + 1; (n & (n - 1)) == 0) {
+            std::fprintf(stderr, "IMAGE_UPLOAD_PARALLEL copies=%llu mb=%.1f avg_us=%.0f\n",
+                         (unsigned long long)n, double(copied.load()) / 1048576.0,
+                         double(copy_ns.load()) / 1000.0 / double(n));
+        }
+        staging.Flush();
+        return {staging.buffer, staging.offset};
+    }
+    // iss END phase 3 ISS_IMAGE_UPLOAD_PARALLEL
     memory->CopySparseMemory(device_addr, staging.mapped, staging.size);
     staging.Flush();
     return {staging.buffer, staging.offset};
@@ -3069,11 +3456,80 @@ bool BufferCache::IsRegionGpuModified(VAddr addr, size_t size) {
     return memory_tracker->IsRegionGpuModified(addr, size);
 }
 
+// Ported from HayatoG/iss_pc 98f295b3 (ISS_TABLE_LEAN), see buffer_cache.h.
+std::pair<const Buffer*, u64> BufferCache::ObtainLeanHugeRead(VAddr device_addr, u64 full_size,
+                                                              bool is_texel_buffer) {
+    if (device_addr == 0 || full_size <= LeanPrefixBytes ||
+        device_addr > std::numeric_limits<VAddr>::max() - full_size)
+        return {nullptr, 0};
+    // The arena for the whole range first (the table crosses a 4 GB arena page): asking for the
+    // prefix alone could create a one-page arena the full descriptor would overrun.
+    const u64 first_block = device_addr >> block_shift;
+    const u64 last_block = (device_addr + full_size - 1) >> block_shift;
+    const Buffer* arena = GetArena(first_block, last_block);
+    if (!arena || !arena->IsInBounds(device_addr, full_size)) return {nullptr, 0};
+    // Residency and upload of the prefix only, through the normal path (barriers, tracking).
+    const auto [buffer, offset] =
+        ObtainBuffer(device_addr, u32(LeanPrefixBytes), false, is_texel_buffer, nullptr);
+    if (buffer != arena) return {nullptr, 0};
+    static std::atomic<u64> binds{};
+    if (binds.fetch_add(1, std::memory_order_relaxed) == 0)
+        std::fprintf(stderr, "TABLE_LEAN bind base=%llx full=%llu MB resident_prefix=%llu MB\n",
+                     (unsigned long long)device_addr, (unsigned long long)(full_size >> 20),
+                     (unsigned long long)(LeanPrefixBytes >> 20));
+    return {buffer, offset};
+}
+
+// Ported from HayatoG/iss_pc (BufferCache::PrefaultArena), see buffer_cache.h.
+bool BufferCache::PrefaultArena(VAddr device_addr, u32 size) {
+    if (cp_split_enabled || compute_queue || size == 0 || device_addr == 0 ||
+        device_addr > std::numeric_limits<VAddr>::max() - size || !liverpool ||
+        !liverpool->IsCurrentCpThread())
+        return false;
+    const u64 first_block = device_addr >> block_shift;
+    const u64 last_block = (device_addr + size - 1) >> block_shift;
+    if ((first_block >> blocks_per_arena_page_shift) != (last_block >> blocks_per_arena_page_shift))
+        return false;
+    // A GPU producer's bytes need a readback first: left to the command processor's own path.
+    if (HasGpuData(device_addr, size)) return false;
+    const auto* arena = GetArena(first_block, last_block);
+    EnsureResident(arena, first_block, last_block);
+    SynchronizeMemory(arena, device_addr, size, false, false);
+    return true;
+}
+
+namespace {
+/// ISS_RESIDENCY_SHARED_PEEK=1 (default 0; ported from HayatoG/iss_pc 98f295b3): PeekArena and
+/// PeekPublishedArena only read the residency table, so they take its lock shared.
+bool ResidencySharedPeek() {
+    static const bool on = [] {
+        const char* p = std::getenv("ISS_RESIDENCY_SHARED_PEEK");
+        const bool value = p && p[0] == '1';
+        if (value) std::fprintf(stderr, "RESIDENCY_SHARED_PEEK on: arena lookups share the residency lock\n");
+        return value;
+    }();
+    return on;
+}
+/// Shared or exclusive, by ResidencySharedPeek.
+struct PeekLock {
+    SrwSharedMutex& m;
+    const bool shared;
+    explicit PeekLock(SrwSharedMutex& mutex) : m{mutex}, shared{ResidencySharedPeek()} {
+        if (shared) m.lock_shared(); else m.lock();
+    }
+    ~PeekLock() {
+        if (shared) m.unlock_shared(); else m.unlock();
+    }
+    PeekLock(const PeekLock&) = delete;
+    PeekLock& operator=(const PeekLock&) = delete;
+};
+} // namespace
+
 std::pair<const Buffer*, u64> BufferCache::PeekArena(VAddr device_addr, u32 size) {
     if (size == 0 || device_addr == 0 || device_addr > std::numeric_limits<u64>::max() - size) {
         return {nullptr, 0};
     }
-    std::scoped_lock lock{residency_mutex};
+    PeekLock lock{residency_mutex}; // read only
     const u64 first_block = device_addr >> block_shift;
     const u64 last_block = (device_addr + size - 1) >> block_shift;
     if (!IsResident(first_block, last_block)) {
@@ -3092,7 +3548,7 @@ BufferCache::PublishedArena BufferCache::PeekPublishedArena(VAddr device_addr,
                                                             u32 size) const {
     if (size == 0 || device_addr == 0 || device_addr > std::numeric_limits<u64>::max() - size)
         return {};
-    std::scoped_lock lock{residency_mutex};
+    PeekLock lock{residency_mutex}; // read only
     const u64 first_block = device_addr >> block_shift;
     const u64 last_block = (device_addr + size - 1) >> block_shift;
     if (!IsResident(first_block, last_block)) return {};
@@ -3104,6 +3560,20 @@ BufferCache::PublishedArena BufferCache::PeekPublishedArena(VAddr device_addr,
     if (!required_tick) return {};
     return {arena, arena->Offset(device_addr), *required_tick,
             published_bda_g_tick.load(std::memory_order_acquire)};
+}
+
+u32 BufferCache::PublishedArenaFailure(VAddr device_addr, u32 size) const {
+    if (size == 0 || device_addr == 0 || device_addr > std::numeric_limits<u64>::max() - size)
+        return 1;
+    std::scoped_lock lock{residency_mutex};
+    const u64 first_block = device_addr >> block_shift;
+    const u64 last_block = (device_addr + size - 1) >> block_shift;
+    const auto* arena = address_space[first_block >> blocks_per_arena_page_shift];
+    if (!arena) return 2;
+    if (address_space[last_block >> blocks_per_arena_page_shift] != arena) return 3;
+    if (!IsResident(first_block, last_block)) return 4;
+    if (!residency_publication.RequiredSubmittedTick(arena)) return 5;
+    return 0;
 }
 
 std::optional<BufferCache::AscArenaPreflight> BufferCache::PrepareArenaForAsc(
@@ -3601,6 +4071,7 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
         }
         decltype(Staging().Request(MaxUploadPartBytes, MemoryType::HostUncached)) staging{};
         boost::container::small_vector<vk::BufferCopy, 4> part_copies;
+        std::vector<GuestCopyRange> part_sources;
         // Keep at most two dedicated staging buffers in flight. Flush each completed part so
         // its GPU transfer can overlap the CPU copy of the next one. A buffer becomes reusable
         // only after the tick that reads it has completed; waiting on that tick also covers
@@ -3626,11 +4097,16 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
             staging = Staging().Request(MaxUploadPartBytes, MemoryType::HostUncached);
             staging_request_ns += Common::Perf::NowNs() - request_start;
         }, [&](VAddr address, u64 offset, u64 bytes) {
-            const u64 copy_start = Common::Perf::NowNs();
-            ParallelGuestCopy(memory, address, staging.mapped + offset, bytes);
-            guest_copy_ns += Common::Perf::NowNs() - copy_start;
+            // Copied below, all the ranges of the part at once: one by one, a range under
+            // 8 MB was copied by a single thread (the 2.6 GB texture heap view of the loading
+            // spikes arrives in ~260 ranges, 2026-11-25).
+            part_sources.push_back({address, staging.mapped + offset, bytes});
             part_copies.emplace_back(staging.offset + offset, address - arena->cpu_addr, bytes);
         }, [&](u64 bytes) {
+            const u64 copy_start = Common::Perf::NowNs();
+            ParallelGuestCopyRanges(memory, part_sources);
+            part_sources.clear();
+            guest_copy_ns += Common::Perf::NowNs() - copy_start;
             const u64 flush_start = Common::Perf::NowNs();
             staging.Flush();
             staging_flush_ns += Common::Perf::NowNs() - flush_start;
@@ -4125,3 +4601,24 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info, bool graphic
 
 } // namespace VideoCore
 
+// SrwSharedMutex (buffer_cache.h), ported from HayatoG/iss_pc 98f295b3. Last in the file:
+// <windows.h> macros reach no code above.
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+namespace VideoCore {
+static_assert(sizeof(SRWLOCK) == sizeof(void*));
+static PSRWLOCK Srw(void*& state) noexcept {
+    return reinterpret_cast<PSRWLOCK>(&state);
+}
+void SrwSharedMutex::lock() noexcept { AcquireSRWLockExclusive(Srw(srw)); }
+bool SrwSharedMutex::try_lock() noexcept { return TryAcquireSRWLockExclusive(Srw(srw)) != 0; }
+void SrwSharedMutex::unlock() noexcept { ReleaseSRWLockExclusive(Srw(srw)); }
+void SrwSharedMutex::lock_shared() noexcept { AcquireSRWLockShared(Srw(srw)); }
+bool SrwSharedMutex::try_lock_shared() noexcept { return TryAcquireSRWLockShared(Srw(srw)) != 0; }
+void SrwSharedMutex::unlock_shared() noexcept { ReleaseSRWLockShared(Srw(srw)); }
+} // namespace VideoCore

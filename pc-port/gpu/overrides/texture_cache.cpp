@@ -1,9 +1,13 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <filesystem>
 #include <mutex>
+#include <string>
+#include <vector>
 #include <thread>
 #include <unordered_map>
 #include "gpu_blackbox.h"
@@ -86,6 +90,147 @@ Headroom ParseHeadroom() {
         h = {true, u64(t) << 20, u64(pr) << 20, u64(c) << 20};
     return h;
 }
+
+// iss BEGIN phase 3 (2026-12-05) ISS_STREAM_BURST_LOG=1 (diagnosis, default off): the census of a
+// guest frame with 4 MB or more of image upload (the "17 MB" frames: 3 images of 5,783,552 bytes,
+// plus small ones of 22,784), and of one ordinary frame in 600 to compare: the images uploaded
+// (1 MB or more), the guest-range invalidations over image pages that were not single faults (the
+// texture streamer's DMA copies), the images they made CPU dirty, and the render targets bound
+// (FindRenderTarget / FindDepthTarget: one call per native segment or generic render pass) with
+// their calls and the layers used. The point: which target takes the ~900 extra passes of those
+// frames (October: a 64x64x256 RGBA8 array, ~1000 passes per streaming burst).
+struct BurstImage {
+    u64 addr;
+    u32 size, w, h, layers, mips, tile;
+    vk::Format fmt;
+};
+struct BurstTarget {
+    u64 addr = 0;
+    u32 w = 0, h = 0, layers = 0, calls = 0, min_layer = ~0u, max_layer = 0, distinct = 0;
+    vk::Format fmt{};
+    bool depth = false;
+    std::array<u64, 4> seen{}; // layers 0-255 used this frame
+};
+struct BurstCensus {
+    std::mutex mutex;
+    u64 frame = ~0ull;
+    u64 upload_bytes = 0;
+    u32 rt_calls = 0;
+    u64 frames_seen = 0;
+    u32 lines = 0;
+    std::vector<BurstImage> images;
+    std::unordered_map<u64, BurstTarget> targets;
+} g_burst;
+std::atomic<u64> g_burst_inval_calls{0}, g_burst_inval_bytes{0}, g_burst_inval_images{0};
+
+bool BurstLogEnabled() {
+    static const bool on = [] {
+        const char* p = std::getenv("ISS_STREAM_BURST_LOG");
+        const bool v = p && p[0] == '1';
+        if (v)
+            std::fprintf(stderr, "STREAM_BURST_LOG on (frames with >= 4 MB of image upload, "
+                                 "plus one control frame in 600)\n");
+        return v;
+    }();
+    return on;
+}
+
+// Called with g_burst.mutex held: closes the previous frame's census when the guest frame moved.
+void BurstFrameLocked() {
+    auto& c = g_burst;
+    const u64 now = Common::Perf::GuestFrameCounter().load(std::memory_order_relaxed);
+    if (now == c.frame) {
+        return;
+    }
+    if (c.frame != ~0ull) {
+        const bool burst = c.upload_bytes >= (4ull << 20);
+        const bool control = !burst && c.rt_calls > 0 && (c.frames_seen % 600) == 0;
+        ++c.frames_seen;
+        const u64 inval_calls = g_burst_inval_calls.exchange(0, std::memory_order_relaxed);
+        const u64 inval_bytes = g_burst_inval_bytes.exchange(0, std::memory_order_relaxed);
+        const u64 inval_images = g_burst_inval_images.exchange(0, std::memory_order_relaxed);
+        if ((burst || control) && c.lines < 400) {
+            ++c.lines;
+            std::vector<const BurstTarget*> top;
+            top.reserve(c.targets.size());
+            for (const auto& [key, t] : c.targets) {
+                top.push_back(&t);
+            }
+            std::sort(top.begin(), top.end(),
+                      [](const BurstTarget* a, const BurstTarget* b) { return a->calls > b->calls; });
+            std::string text;
+            char item[256];
+            for (const auto& im : c.images) {
+                std::snprintf(item, sizeof(item), " img=%llx:%u:%ux%ux%u:m%u:t%u:%s",
+                              (unsigned long long)im.addr, im.size, im.w, im.h, im.layers, im.mips,
+                              im.tile, vk::to_string(im.fmt).c_str());
+                text += item;
+            }
+            for (size_t i = 0; i < top.size() && i < 5; ++i) {
+                const auto& t = *top[i];
+                std::snprintf(item, sizeof(item), " rt=%llx:%ux%ux%u:%s%s:calls%u:layers%u-%u:distinct%u",
+                              (unsigned long long)t.addr, t.w, t.h, t.layers,
+                              vk::to_string(t.fmt).c_str(), t.depth ? ":depth" : "", t.calls,
+                              t.min_layer == ~0u ? 0u : t.min_layer, t.max_layer, t.distinct);
+                text += item;
+            }
+            std::fprintf(stderr,
+                         "STREAM_BURST %s frame=%llu upload_kb=%llu rt_calls=%u rt_images=%zu "
+                         "inval_calls=%llu inval_kb=%llu inval_images=%llu%s\n",
+                         burst ? "burst" : "control", (unsigned long long)c.frame,
+                         (unsigned long long)(c.upload_bytes >> 10), c.rt_calls, c.targets.size(),
+                         (unsigned long long)inval_calls, (unsigned long long)(inval_bytes >> 10),
+                         (unsigned long long)inval_images, text.c_str());
+        }
+    }
+    c.frame = now;
+    c.upload_bytes = 0;
+    c.rt_calls = 0;
+    c.images.clear();
+    c.targets.clear();
+}
+
+void BurstNoteUpload(const Image& image) {
+    std::scoped_lock lock{g_burst.mutex};
+    BurstFrameLocked();
+    g_burst.upload_bytes += image.info.guest_size;
+    if (image.info.guest_size >= (1u << 20) && g_burst.images.size() < 12) {
+        g_burst.images.push_back({image.info.guest_address, u32(image.info.guest_size),
+                                  image.info.size.width, image.info.size.height,
+                                  image.info.resources.layers, image.info.resources.levels,
+                                  u32(image.info.tile_mode), image.info.pixel_format});
+    }
+}
+
+void BurstNoteTarget(const Image& image, const ImageViewInfo& view, bool depth) {
+    std::scoped_lock lock{g_burst.mutex};
+    BurstFrameLocked();
+    ++g_burst.rt_calls;
+    const u64 key = image.info.guest_address ^ (u64(image.info.resources.layers) << 48) ^
+                    (u64(depth) << 63) ^ (u64(image.info.pixel_format) << 40);
+    auto& t = g_burst.targets[key];
+    if (t.calls == 0) {
+        t.addr = image.info.guest_address;
+        t.w = image.info.size.width;
+        t.h = image.info.size.height;
+        t.layers = image.info.resources.layers;
+        t.fmt = image.info.pixel_format;
+        t.depth = depth;
+    }
+    ++t.calls;
+    const u32 layer = view.range.base.layer;
+    t.min_layer = std::min(t.min_layer, layer);
+    t.max_layer = std::max(t.max_layer, layer);
+    if (layer < 256) {
+        u64& word = t.seen[layer >> 6];
+        const u64 bit = 1ull << (layer & 63);
+        if (!(word & bit)) {
+            word |= bit;
+            ++t.distinct;
+        }
+    }
+}
+// iss END phase 3 ISS_STREAM_BURST_LOG
 } // namespace
 
 void TextureCache::AssertNoAscTextureAccessSlow() const {
@@ -358,6 +503,13 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
         return;
     }
     Common::Perf::Add(Common::Perf::TexInvalidateLocked);
+    // iss phase 3 ISS_STREAM_BURST_LOG: ranges larger than a page are not single write faults
+    // (the command processor's DMA copies, the runtime's file reads).
+    const bool burst_range = size > 4096 && BurstLogEnabled();
+    if (burst_range) [[unlikely]] {
+        g_burst_inval_calls.fetch_add(1, std::memory_order_relaxed);
+        g_burst_inval_bytes.fetch_add(size, std::memory_order_relaxed);
+    }
     std::scoped_lock lock{mutex};
     ForEachImageInRegion(pages_start, pages_end - pages_start, [&](ImageId image_id, Image& image) {
         const auto image_begin = image.info.guest_address;
@@ -367,6 +519,9 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
         if (image.Overlaps(addr, size)) {
             // Modified region overlaps image, so the image was definitely accessed by this fault.
             // Untrack the image, so that the range is unprotected and the guest can write freely.
+            if (burst_range && False(image.flags & ImageFlagBits::CpuDirty)) [[unlikely]] {
+                g_burst_inval_images.fetch_add(1, std::memory_order_relaxed);
+            }
             image.flags |= ImageFlagBits::CpuDirty;
             UntrackImage(image_id);
         } else if (pages_end < image_end) {
@@ -407,15 +562,37 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
             const VAddr ahead = pages_end;
             const VAddr ahead_end = ahead + streak_bytes;
             ImageIds marked;
+            // ISS_TEX_FAULT_STREAK_NOHASH=1 (default 0; ported from HayatoG/iss_pc, their issue
+            // #632 "permanent freeze - texture cache fault streak deadlocks with the command
+            // processor"): MarkAsMaybeDirty below hashes the image's guest bytes while this
+            // thread holds the texture cache mutex. A GPU-protected page in that range faults
+            // again, the nested fault queues a readback and waits for the command processor,
+            // which can be waiting for this mutex in FindImage: a freeze for good. With the
+            // switch this path never reads guest memory: it marks the images CPU dirty and
+            // untracks them, and skips images the GPU wrote or that are already dirty (UpdateImage
+            // re-tracks before uploading, so a later guest write still faults and is seen).
+            static const bool streak_nohash = [] {
+                const char* p = std::getenv("ISS_TEX_FAULT_STREAK_NOHASH");
+                const bool on = p && p[0] == '1';
+                if (on) std::fprintf(stderr, "TEX_FAULT_STREAK nohash on (iss_pc#632 deadlock fix)\n");
+                return on;
+            }();
             ForEachImageInRegion(ahead, streak_bytes, [&](ImageId image_id, Image& image) {
                 if (image.info.guest_address >= ahead &&
                     image.info.guest_address + image.info.guest_size <= ahead_end &&
-                    image.IsTracked())
+                    image.IsTracked() &&
+                    (!streak_nohash ||
+                     False(image.flags & (ImageFlagBits::GpuModified | ImageFlagBits::Dirty))))
                     marked.push_back(image_id);
             });
             for (const ImageId image_id : marked) {
                 BumpImageGeneration(image_id);
-                MarkAsMaybeDirty(image_id, slot_images[image_id]);
+                if (streak_nohash) {
+                    slot_images[image_id].flags |= ImageFlagBits::CpuDirty;
+                    UntrackImage(image_id);
+                } else {
+                    MarkAsMaybeDirty(image_id, slot_images[image_id]);
+                }
             }
             next_page = ahead_end >> 12;
             tex_streak_images.fetch_add(marked.size(), std::memory_order_relaxed);
@@ -1195,6 +1372,9 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
     }
     image.usage.render_target = 1u;
     UpdateImage(image_id);
+    if (BurstLogEnabled()) [[unlikely]] { // iss phase 3 ISS_STREAM_BURST_LOG
+        BurstNoteTarget(slot_images[image_id], desc.view_info, false);
+    }
 
     // Register meta data for this color buffer (once: the image remembers it)
     if (desc.info.meta_info.cmask_addr &&
@@ -1220,6 +1400,9 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
     image.flags |= ImageFlagBits::GpuModified;
     image.usage.depth_target = 1u;
     UpdateImage(image_id);
+    if (BurstLogEnabled()) [[unlikely]] { // iss phase 3 ISS_STREAM_BURST_LOG
+        BurstNoteTarget(slot_images[image_id], desc.view_info, true);
+    }
 
     // Register meta data for this depth buffer (once: the image remembers it)
     if (desc.info.meta_info.htile_addr &&
@@ -1376,6 +1559,9 @@ void TextureCache::RefreshImage(Image& image) {
     const bool log_big = big_upload_log && image.info.guest_size >= (4u << 20);
     const u64 t0 = log_big ? Common::Perf::NowNs() : 0;
     Common::Perf::Add(Common::Perf::ImageUploadBytes, image.info.guest_size);
+    if (BurstLogEnabled()) [[unlikely]] { // iss phase 3 ISS_STREAM_BURST_LOG
+        BurstNoteUpload(image);
+    }
     const auto [in_buffer, in_offset] =
         buffer_cache.ObtainBufferForImage(image.info.guest_address, image.info.guest_size);
     const u64 t1 = log_big ? Common::Perf::NowNs() : 0;

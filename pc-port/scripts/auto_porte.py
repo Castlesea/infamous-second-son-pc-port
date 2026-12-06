@@ -3,7 +3,7 @@
 python scripts/auto_porte.py <label> [--build DIR] [--seconds 130] [--save city|<scene>|DIR]
                              [--pad run|turn|none] [--cold] [--set K=V ...]
 
-- Flags: exactly what Jogar-Porte.cmd (play_porte.py) gives the game, plus the pad script.
+- Flags: exactly what play_porte.py gives the game, plus the pad script.
 - Saves: a scene copy (run_probe isolates it; the user's saves are never written).
 - Shader cache: a private copy of the user's accumulated cache, never promoted back. --cold adds a
   random ISS_SHADER_SALT and no library: every shader is new, as for a release player.

@@ -24,7 +24,11 @@
 #define ISS_SYSV __attribute__((sysv_abi))
 #endif
 
+uint64_t IssImageBase(); // bridge.cpp (ISS_FRAME_DESC)
+
 namespace iss::native_passes {
+
+thread_local u64 lane_technique{};
 namespace {
 using u8 = std::uint8_t;
 
@@ -158,6 +162,12 @@ struct Lane {
     bool key_dirty{true};
     std::array<u32, MaskWords> written{}; ///< tracked words written since the start
     Segment* open{};
+    u64 marker_technique{}; ///< ISS_TECHNIQUE_COST: the technique of the last engine marker
+    /// ISS_FRAME_DESC: the hooked engine call being drawn (its start marker: kind 1 item, 2
+    /// instanced, 3 instanced depth; 0 outside a call) and its draws so far.
+    u32 call_kind{};
+    std::array<u64, 4> call{};
+    u32 call_draw{};
     /// The open compute segment (submit mode; never open together with `open`).
     Segment* open_cs{};
     /// Register writes since the open segment's last recorded draw (not in it yet).
@@ -176,6 +186,9 @@ struct Lane {
     /// Segments of this lane, oldest first (recycled once retired).
     std::deque<Segment*> segments;
     std::vector<Segment*> spare;
+    /// ISS_NATIVE_PASSES_SEGMENT_UNBLOCK: old segments that cannot retire yet, set aside so the
+    /// ones behind them can (ported from HayatoG/iss_pc 98f295b3).
+    std::vector<Segment*> parked;
     u32 next_generation{1};
     void* user{}; ///< the rasterizer's (Segment::lane_user)
     /// The segment holding a recorded draw whose packet the engine is writing now.
@@ -236,7 +249,67 @@ bool AttachmentNeutral(u32 reg) {
     }
 }
 
+// Whether the segment can be recorded again; abandons one the command processor passed over.
+// (Same tests as TakeSegment's loop below; used by ISS_NATIVE_PASSES_SEGMENT_UNBLOCK.)
+bool Reusable(Lane& l, Segment* s) {
+    u32 state = s->state.load(std::memory_order_acquire);
+    if (state == Ready && l.next_generation - s->generation > 8192) {
+        u32 expected = Ready;
+        if (s->state.compare_exchange_strong(expected, Abandoned)) {
+            stats.abandoned.fetch_add(1, std::memory_order_relaxed);
+            cb.abandon(*s);
+        }
+        state = s->state.load(std::memory_order_acquire);
+    }
+    if (state == Open || state == Ready || state == Claimed) return false;
+    return state != Done || cb.retired(*s);
+}
+
+// ISS_NATIVE_PASSES_SEGMENT_UNBLOCK=1 (default 0; ported from HayatoG/iss_pc 98f295b3, their
+// default on since 2026-11-28): without it one passed-over segment at the front of a lane holds
+// every later one until it is abandoned 8192 segments on, so each lane grows to thousands of
+// segments and their command buffers (theirs: several GB of RAM in long sessions). With it a
+// front segment older than 1024 generations that cannot retire yet is parked aside, the ones
+// behind it are recycled, and parked ones are recycled once they can be.
+static bool SegmentUnblock() {
+    static const bool on = [] {
+        // Default on since 2026-12-05 (A/B xsu1/xsu2 vs xb1/xb2: same FPS, fewer slow frames);
+        // ISS_NATIVE_PASSES_SEGMENT_UNBLOCK=0 turns it off.
+        const char* p = std::getenv("ISS_NATIVE_PASSES_SEGMENT_UNBLOCK");
+        const bool value = !p || p[0] != '0';
+        if (value) std::fprintf(stderr, "NATIVE_PASSES_SEGMENT_UNBLOCK on\n");
+        return value;
+    }();
+    return on;
+}
+
 Segment* TakeSegment(Lane& l) {
+    if (SegmentUnblock()) {
+        constexpr u32 ParkAge = 1024;
+        while (!l.segments.empty()) {
+            Segment* s = l.segments.front();
+            if (Reusable(l, s)) {
+                l.segments.pop_front();
+                s->state.store(Free, std::memory_order_relaxed);
+                l.spare.push_back(s);
+                continue;
+            }
+            if (l.next_generation - s->generation <= ParkAge) break;
+            static std::atomic<u32> reported{};
+            if (reported.fetch_add(1, std::memory_order_relaxed) < 12)
+                std::fprintf(stderr, "NATIVE_PASSES_PARKED state=%u age=%u\n",
+                             u32(s->state.load(std::memory_order_relaxed)),
+                             l.next_generation - s->generation);
+            l.segments.pop_front();
+            l.parked.push_back(s);
+        }
+        std::erase_if(l.parked, [&](Segment* s) {
+            if (!Reusable(l, s)) return false;
+            s->state.store(Free, std::memory_order_relaxed);
+            l.spare.push_back(s);
+            return true;
+        });
+    }
     // Recycle retired segments, oldest first.
     while (!l.segments.empty()) {
         Segment* s = l.segments.front();
@@ -262,7 +335,7 @@ Segment* TakeSegment(Lane& l) {
         s = l.spare.back();
         l.spare.pop_back();
     } else {
-        if (l.segments.size() > 16384) {
+        if (l.segments.size() + l.parked.size() > 16384) {
             stats.no_segment.fetch_add(1, std::memory_order_relaxed);
             return nullptr;
         }
@@ -399,6 +472,171 @@ Segment* PostLearn(Lane& l, const u32* packet) {
 
 // Applies the packets of [p, end) to the lane; a packet a segment cannot span closes the open
 // one first.
+// ISS_FRAME_DESC=1 (with ISS_ENGINE_MARKERS=1 ISS_TECHNIQUE_COST=1; native renderer plan phase 1,
+// docs/fase1-descricao-quadro.md): a prediction test of the frame described from the engine's
+// calls. Each draw of a hooked engine call of the technique class ISS_FRAME_DESC_VTABLE (eboot
+// relative, default 0xd0fac8 CFxDeferredObject, the G-buffer; 0 all) is keyed by the call's identity
+// (marker kind and its four words: technique, geometry, material/instances, item/count) and its
+// draw number in the call. At every later sighting of the key each field of the draw counts as
+// the same as last time or different: the fields always the same can be prepared once, the others
+// are what the engine must tell. Every 10 s FRAME_DESC lines: coverage (the lanes' draws inside a
+// call) and per field same/different.
+namespace frame_desc {
+constexpr u32 FieldCount = 5 + 2 * UserWords;
+const char* FieldName(u32 f) {
+    static const char* const fixed[5] = {"state_key", "index_address", "index_count", "index_type",
+                                         "instances"};
+    static char names[2 * UserWords][8];
+    if (f < 5) return fixed[f];
+    f -= 5;
+    char* n = names[f];
+    if (!n[0]) std::snprintf(n, sizeof(names[f]), "%s%u", f < UserWords ? "vs" : "ps", f % UserWords);
+    return n;
+}
+bool Enabled() {
+    static const bool on = [] {
+        const char* a = std::getenv("ISS_FRAME_DESC");
+        const char* b = std::getenv("ISS_TECHNIQUE_COST");
+        return a && a[0] == '1' && b && b[0] == '1';
+    }();
+    return on;
+}
+u64 FilterVtable() {
+    static const u64 vt = [] {
+        const char* p = std::getenv("ISS_FRAME_DESC_VTABLE");
+        return p ? u64(std::strtoull(p, nullptr, 0)) : 0xd0fac8ull;
+    }();
+    return vt;
+}
+struct Shard {
+    std::mutex mutex;
+    std::unordered_map<u64, std::array<u64, FieldCount>> seen;
+};
+std::array<Shard, 16> shards;
+std::array<std::atomic<u64>, FieldCount> same{}, different{};
+std::atomic<u64> draws{}, in_call{}, in_class{}, first_seen{}, resets{};
+std::array<std::atomic<u64>, 4> by_kind{}; ///< in_class draws by call kind (1 item, 2 instanced, 3 depth)
+// Where the per frame pointers (user data pairs vs2/3, vs4/5, vs8/9, vs12/13, ps12/13) point,
+// by region: 0 = call[2] (instance list / material) or the 64 KB after it, 1 = the 4 KB after
+// call[1] (geometry), 2 = the command buffer chunk the lane follows, 3 = heap B (0x20000000, the
+// per frame data), 4 = heap A (0x80000000..0x100000000), 5 = heap C (0x200000000 on), 6 other.
+constexpr u32 OriginPairs = 5, OriginKinds = 8;
+constexpr u32 origin_words[OriginPairs] = {VsUser0 + 2, VsUser0 + 4, VsUser0 + 8, VsUser0 + 12, PsUser0 + 12};
+constexpr const char* origin_pair_names[OriginPairs] = {"vs2", "vs4", "vs8", "vs12", "ps12"};
+constexpr const char* origin_names[OriginKinds] = {"call2", "in_geometry", "in_chunk", "heap_b",
+                                                   "heap_a", "heap_c", "chunk_embedded", "other"};
+std::array<std::array<std::atomic<u64>, OriginKinds>, OriginPairs> origins{};
+thread_local std::array<u64, OriginPairs> previous_pointer{};
+std::atomic<u64> last_report_ns{};
+u64 image_base{};
+
+void Report() {
+    const u64 now = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count());
+    u64 last = last_report_ns.load(std::memory_order_relaxed);
+    if (last == 0) {
+        last_report_ns.compare_exchange_strong(last, now);
+        return;
+    }
+    if (now - last < 10'000'000'000ull || !last_report_ns.compare_exchange_strong(last, now)) return;
+    const u64 d = draws.exchange(0), c = in_call.exchange(0), k = in_class.exchange(0),
+              f = first_seen.exchange(0), r = resets.exchange(0);
+    std::fprintf(stderr,
+                 "FRAME_DESC window draws=%llu in_call=%llu (%.2f%%) in_class=%llu first_seen=%llu "
+                 "table_resets=%llu vtable=0x%llx kinds[item=%llu instanced=%llu depth=%llu]\n",
+                 (unsigned long long)d, (unsigned long long)c, d ? 100.0 * double(c) / double(d) : 0.0,
+                 (unsigned long long)k, (unsigned long long)f, (unsigned long long)r,
+                 (unsigned long long)FilterVtable(), (unsigned long long)by_kind[1].exchange(0),
+                 (unsigned long long)by_kind[2].exchange(0), (unsigned long long)by_kind[3].exchange(0));
+    char line[4096];
+    int n = std::snprintf(line, sizeof(line), "FRAME_DESC fields(same/different)");
+    for (u32 i = 0; i < FieldCount; ++i) {
+        const u64 a = same[i].exchange(0), b = different[i].exchange(0);
+        if (a + b == 0) continue;
+        n += std::snprintf(line + n, sizeof(line) - n, " %s=%llu/%llu", FieldName(i),
+                           (unsigned long long)a, (unsigned long long)b);
+        if (n > int(sizeof(line)) - 64) break;
+    }
+    std::fprintf(stderr, "%s\n", line);
+    for (u32 i = 0; i < OriginPairs; ++i) {
+        n = std::snprintf(line, sizeof(line), "FRAME_DESC origin %s", origin_pair_names[i]);
+        for (u32 k = 0; k < OriginKinds; ++k)
+            n += std::snprintf(line + n, sizeof(line) - n, " %s=%llu", origin_names[k],
+                               (unsigned long long)origins[i][k].exchange(0));
+        std::fprintf(stderr, "%s\n", line);
+    }
+    std::fflush(stderr);
+}
+
+void Note(Lane& l, u64 key, u64 index_address, u32 index_count) {
+    if (!Enabled()) return;
+    draws.fetch_add(1, std::memory_order_relaxed);
+    Report();
+    if (l.call_kind == 0 || !l.call[0]) return;
+    in_call.fetch_add(1, std::memory_order_relaxed);
+    const u32 draw_number = l.call_draw++;
+    if (const u64 filter = FilterVtable()) {
+        if (!image_base) image_base = ::IssImageBase();
+        const u64 vt = *reinterpret_cast<const u64*>(l.call[0]) - image_base;
+        if (vt != filter) return;
+    }
+    in_class.fetch_add(1, std::memory_order_relaxed);
+    by_kind[l.call_kind & 3].fetch_add(1, std::memory_order_relaxed);
+    for (u32 i = 0; i < OriginPairs; ++i) {
+        const u64 ptr = u64(l.words[origin_words[i]]) | (u64(l.words[origin_words[i] + 1]) << 32);
+        u32 o = 7;
+        const u64 chunk_lo = l.dcb ? u64(l.dcb->begin) : 0, chunk_hi = l.dcb ? u64(l.dcb->end) : 0;
+        if (ptr >= l.call[2] && ptr - l.call[2] < 0x10000) o = 0;
+        else if (ptr >= l.call[1] && ptr - l.call[1] < 0x1000) o = 1;
+        else if (ptr >= chunk_lo && ptr < chunk_hi) o = 2;
+        // Gnm embedded data is taken from the chunk's end down (the end pointer moves).
+        else if (chunk_hi && ptr >= chunk_hi && ptr - chunk_hi < 0x100000) o = 6;
+        else if (ptr >= 0x20000000ull && ptr < 0x40000000ull) o = 3;
+        else if (ptr >= 0x80000000ull && ptr < 0x100000000ull) o = 4;
+        else if (ptr >= 0x200000000ull) o = 5;
+        previous_pointer[i] = ptr;
+        origins[i][o].fetch_add(1, std::memory_order_relaxed);
+    }
+    std::array<u64, FieldCount> v{};
+    v[0] = key;
+    v[1] = index_address;
+    v[2] = index_count;
+    v[3] = l.index_type;
+    v[4] = l.instances;
+    for (u32 i = 0; i < UserWords; ++i) {
+        v[5 + i] = l.words[VsUser0 + i];
+        v[5 + UserWords + i] = l.words[PsUser0 + i];
+    }
+    u64 id = 0xcbf29ce484222325ull;
+    const auto mix = [&](u64 x) { id = (id ^ x) * 0x100000001b3ull; id ^= id >> 29; };
+    // An instanced call's instance list (call[2]) and count (call[3]) are rebuilt every frame: the
+    // identity is its technique and geometry; an item call's is all four (item and material).
+    mix(l.call_kind);
+    mix(l.call[0]);
+    mix(l.call[1]);
+    if (l.call_kind == 1) {
+        mix(l.call[2]);
+        mix(l.call[3]);
+    }
+    mix(draw_number);
+    auto& shard = shards[id & 15];
+    std::scoped_lock lock{shard.mutex};
+    if (shard.seen.size() > 262144) {
+        shard.seen.clear();
+        resets.fetch_add(1, std::memory_order_relaxed);
+    }
+    auto [it, fresh] = shard.seen.try_emplace(id, v);
+    if (fresh) {
+        first_seen.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    for (u32 i = 0; i < FieldCount; ++i) {
+        (it->second[i] == v[i] ? same[i] : different[i]).fetch_add(1, std::memory_order_relaxed);
+    }
+    it->second = v;
+}
+} // namespace frame_desc
+
 void Apply(Lane& l, const u32* p, const u32* end) {
     const auto base_of = [](u32 opcode) {
         return opcode == 0x68 ? ConfigBase : opcode == 0x69 ? ContextBase
@@ -484,6 +722,27 @@ void Apply(Lane& l, const u32* p, const u32* end) {
         case 0x10: {
             // The NOPs the command processor acts on: engine/native markers and the flip.
             const u32 word = count > 0 ? p[1] : 0;
+            // ISS_TECHNIQUE_COST: an engine marker (native/engine_draw.cpp) names the technique of
+            // the draw after it and does not close the segment (a marker before every draw made
+            // one draw segments, so the costs measured were not those of play).
+            static const bool technique_cost = [] {
+                const char* v = std::getenv("ISS_TECHNIQUE_COST");
+                return v && v[0] == '1';
+            }();
+            if (technique_cost && (word & 0xFFFFFF00u) == 0x49535300u) {
+                const u32 kind = word & 0xFF;
+                if (kind == 5) l.marker_technique = 0; // the hooked call ended
+                else if (count >= 3) std::memcpy(&l.marker_technique, p + 2, 8);
+                // ISS_FRAME_DESC: a call starts at its item/instanced marker (not the material
+                // one, which comes before it) and ends at its end marker.
+                if (kind == 5) l.call_kind = 0;
+                else if (kind >= 1 && kind <= 3 && count >= 9) {
+                    l.call_kind = kind;
+                    std::memcpy(l.call.data(), p + 2, 32);
+                    l.call_draw = 0;
+                }
+                break;
+            }
             if ((word & 0xFFFFFF00u) == 0x49535300u || (word & 0xFFFFFF00u) == 0x49534700u ||
                 (word & 0xFFFFFF00u) == 0x49534800u || word == 0x68750776u)
                 boundary(0x10);
@@ -565,6 +824,8 @@ void Restart(Lane& l) {
     // Ready segments stay: the command processor reaches them frames later (their token keeps
     // them apart from the new frame's).
     CloseSegment(l, CloseReset);
+    l.marker_technique = 0; // ISS_TECHNIQUE_COST: no hooked call spans command buffers
+    l.call_kind = 0;
     // The command processor's registers where this command buffer started last time (its chunk
     // addresses change from frame to frame), else where it starts now, else the latest.
     l.known = LoadStart(l.first_chunk ? l.first_chunk : l.dcb->begin, l.words);
@@ -643,6 +904,7 @@ u64 ISS_SYSV DrawIndexHook(CommandBuffer* dcb, u32 count, u64 index_address, u32
         l->key = cb.key(l->regs, l->written.data()) | 1;
         l->key_dirty = false;
     }
+    if (l->known) frame_desc::Note(*l, l->key, index_address, count);
     if (l->known && !cb.unlearnable(l->key)) {
         // The draw initiator is 0 outside the PS4 Pro mode (gnmdriver sceGnmDrawIndex).
         const DrawArgs draw{count, 0, index_address};
@@ -652,6 +914,7 @@ u64 ISS_SYSV DrawIndexHook(CommandBuffer* dcb, u32 count, u64 index_address, u32
                 l->open = TakeSegment(*l);
                 if (!l->open) break;
                 l->open->first_draw = packet;
+                l->open->technique = l->marker_technique;
                 l->final_index.clear();
                 l->pending.clear(); // in the command processor's registers at the first draw
                 l->pending_index_type = l->pending_instances = false;
@@ -675,6 +938,7 @@ u64 ISS_SYSV DrawIndexHook(CommandBuffer* dcb, u32 count, u64 index_address, u32
                     s.dyn_check.emplace_back(reg, l->words[reg]);
                 }
             }
+            lane_technique = l->marker_technique;
             const DrawResult r = cb.record(*l->open, l->regs, l->key, l->written.data(), draw);
             if (r == Recorded) {
                 recorded = true;
@@ -904,6 +1168,8 @@ const u32* RecordDispatch(Lane& l, const u32* packet, const u32* next, const u32
 void RecordCommandBuffer(Lane& l, const u32* begin, const u32* end, const std::vector<u32>& start) {
     std::scoped_lock lock{l.mutex};
     LoadTracked(l, start);
+    l.marker_technique = 0; // ISS_TECHNIQUE_COST: no hooked call spans command buffers
+    l.call_kind = 0;
     const u32* p = begin;
     const u32* plain_from = begin;
     while (p < end) {
@@ -946,6 +1212,8 @@ void RecordCommandBuffer(Lane& l, const u32* begin, const u32* end, const std::v
         // An indexed indirect draw records under its own key, once the job saw its state.
         const u64 key = indirect ? IndirectKey(l.key, packet[2], packet[3]) : l.key;
         const bool indirect_known = !indirect || (l.indirect_seen & 7) == 7;
+        frame_desc::Note(l, key, direct ? (u64(packet[2]) | (u64(packet[3]) << 32)) : 0,
+                         direct ? packet[4] : autod ? packet[1] : 0);
         bool recorded = false;
         Segment* token_for = nullptr;
         if (l.open && l.open_indirect != indirect) CloseSegment(l, CloseBoundary);
@@ -965,6 +1233,7 @@ void RecordCommandBuffer(Lane& l, const u32* begin, const u32* end, const std::v
                     l.open = TakeSegment(l);
                     if (!l.open) break;
                     l.open->first_draw = packet;
+                    l.open->technique = l.marker_technique;
                     l.final_index.clear();
                     l.pending.clear();
                     l.pending_index_type = l.pending_instances = false;
@@ -978,6 +1247,7 @@ void RecordCommandBuffer(Lane& l, const u32* begin, const u32* end, const std::v
                                           l.words + PsUser0 + UserWords);
                     seg.dyn_check.clear();
                 }
+                lane_technique = l.marker_technique;
                 const DrawResult r = cb.record(*l.open, l.regs, key, l.written.data(), draw);
                 if (r == Recorded) {
                     recorded = true;
@@ -1195,6 +1465,75 @@ int Install(u64 image_base) {
 void SetCallbacks(const Callbacks& callbacks) {
     cb = callbacks;
     callbacks_set.store(true, std::memory_order_release);
+}
+
+} // namespace iss::native_passes
+extern "C" void IssNativeMissCounters(std::uint64_t* out); // native_passes_rasterizer.inl
+namespace iss::native_passes {
+void OnFlipCsv() {
+    static std::FILE* file = [] {
+        const char* path = std::getenv("ISS_NATIVE_FRAMES");
+        std::FILE* f = path && *path ? std::fopen(path, "wb") : nullptr;
+        if (f) std::setvbuf(f, nullptr, _IOFBF, 1 << 18);
+        return f;
+    }();
+    if (!file) return;
+    // 11 misses, learn_gated, 7 buffer reasons, 4 buffer sites, 2 ISS_NATIVE_BUFFER_CLAMP counters.
+    std::array<u64, 25> miss{};
+    IssNativeMissCounters(miss.data());
+    // 2026-12-05 (docs/engasgos-restantes-20261205.md): the other segment close reasons and the
+    // boundary packets by opcode, per flip, at the END of the row (the old columns keep their
+    // places). The frames with the ~17 MB image upload claim ~3x the segments of a normal heavy
+    // frame with fewer draws; no_record and learn do not grow, so these say which close does.
+    constexpr std::array<u32, 10> BoundaryColumns{0x27, 0x76, 0x69, 0x25, 0x58,
+                                                  0x15, 0x2d, 0x50, 0x3c, 0x48};
+    u64 boundary_other = 0;
+    for (u32 i = 0; i < 257; ++i) {
+        if (std::find(BoundaryColumns.begin(), BoundaryColumns.end(), i) == BoundaryColumns.end())
+            boundary_other += stats.boundary_opcodes[i].load(std::memory_order_relaxed);
+    }
+    const auto boundary = [](u32 opcode) {
+        return stats.boundary_opcodes[opcode].load(std::memory_order_relaxed);
+    };
+    const std::array<u64, 58> now{miss[0], miss[1], miss[2], miss[3], miss[4], miss[5], miss[6],
+                                  miss[7], miss[8], miss[9], miss[10], miss[11],stats.draws.load(), stats.recorded.load(), stats.segments.load(),
+                                  stats.learn_posted.load(), stats.learn_deduped.load(),
+                                  stats.not_ready.load(), stats.abandoned.load(), stats.no_slot.load(),
+                                  stats.claimed.load(), stats.executed_draws.load(),
+                                  stats.rejected.load(), stats.learned.load(),
+                                  stats.close[CloseNoRecord].load(), stats.close[CloseLearn].load(),
+                                  miss[12], miss[13], miss[14], miss[15], miss[16], miss[17], miss[18],
+                                  miss[19], miss[20], miss[21], miss[22], miss[23], miss[24],
+                                  stats.close[CloseBoundary].load(), stats.close[CloseTarget].load(),
+                                  stats.close[CloseChunk].load(), stats.close[CloseFormat].load(),
+                                  stats.close[CloseLane].load(), stats.close[CloseSubmit].load(),
+                                  stats.close[CloseFull].load(), stats.close[CloseReset].load(),
+                                  boundary(BoundaryColumns[0]), boundary(BoundaryColumns[1]),
+                                  boundary(BoundaryColumns[2]), boundary(BoundaryColumns[3]),
+                                  boundary(BoundaryColumns[4]), boundary(BoundaryColumns[5]),
+                                  boundary(BoundaryColumns[6]), boundary(BoundaryColumns[7]),
+                                  boundary(BoundaryColumns[8]), boundary(BoundaryColumns[9]),
+                                  boundary_other};
+    static std::array<u64, 58> last{};
+    static u64 rows = 0;
+    if (rows++ == 0) {
+        std::fputs("frame,miss_state,miss_no_shape,miss_no_template,miss_views,miss_pipeline,"
+                   "miss_format,miss_buffer,miss_ring,miss_pool,miss_command,miss_not_ready,learn_gated,"
+                   "np_draws,np_recorded,np_segments,np_learn_posted,np_learn_deduped,np_not_ready,"
+                   "np_abandoned,np_no_slot,np_claimed,np_executed_draws,np_rejected,np_learned,"
+                   "np_close_no_record,np_close_learn,buf_now_ok,buf_bad_range,buf_no_arena,buf_two_arenas,"
+                   "buf_not_resident,buf_unpublished,buf_heap_partial,buf_site_resource,buf_site_vertex,"
+                   "buf_site_index,buf_site_indirect,buf_clamped,buf_clamped_resolved,"
+                   "np_close_packet,np_close_target,np_close_chunk,np_close_format,np_close_lane,"
+                   "np_close_submit,np_close_full,np_close_reset,bnd_27,bnd_76,bnd_69,bnd_25,"
+                   "bnd_58,bnd_15,bnd_2d,bnd_50,bnd_3c,bnd_48,bnd_other\n", file);
+    } else {
+        std::fprintf(file, "%llu", (unsigned long long)(rows - 1));
+        for (std::size_t i = 0; i < now.size(); ++i)
+            std::fprintf(file, ",%llu", (unsigned long long)(now[i] - last[i]));
+        std::fputs("\n", file);
+    }
+    last = now;
 }
 
 Segment* Claim(const u32* packet) {

@@ -129,6 +129,7 @@ static LONG CALLBACK fault(EXCEPTION_POINTERS *exception) {
     printf("\"rdi\":\"0x%llx\",\"rsi\":\"0x%llx\"}\n",
            (unsigned long long)exception->ContextRecord->Rdi, (unsigned long long)exception->ContextRecord->Rsi);
     fflush(stdout);
+    runtime_files_dump_recent(); // what the game was loading (issue #77)
     gpu_dump_threads(GetCurrentThreadId()); // crash-threads.txt with ISS_CRASH_THREADS=1
     // A fatal diagnostic trap cannot unwind concurrent guest/GPU workers safely.
     // Terminate only this isolated probe after flushing its evidence; no DLL destructors.
@@ -139,6 +140,20 @@ static LONG CALLBACK fault(EXCEPTION_POINTERS *exception) {
 int main(int argc, char **argv) {
     setvbuf(stdout,NULL,_IONBF,0);
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    // ISS_POWER_THROTTLING=0 (opt-in; ported from HayatoG/iss_pc d74bb7f4/98f295b3): opt the process
+    // out of Windows 11 power throttling (EcoQoS), which may run the threads of a process whose window
+    // is not in front on efficient clocks (theirs: 25 FPS instead of 29 in a background window). Unset
+    // keeps Windows' default (they too apply it only in their benchmark until measured more widely).
+    {
+        const char *p = getenv("ISS_POWER_THROTTLING");
+        if (p && p[0] == '0') {
+            struct { ULONG Version, ControlMask, StateMask; } state = {1u, 0x1u | 0x4u, 0u};
+            typedef BOOL (WINAPI *set_info_fn)(HANDLE, int, LPVOID, DWORD);
+            set_info_fn set = (set_info_fn)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetProcessInformation");
+            const BOOL ok = set && set(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, &state, (DWORD)sizeof(state));
+            fprintf(stderr, "POWER_THROTTLING opt-out %s\n", ok ? "applied" : "failed");
+        }
+    }
     if (argc != 3 || (strcmp(argv[2], "--map-only") && strcmp(argv[2], "--entry"))) {
         fprintf(stderr, "Usage: iss-probe.exe boot.bin --map-only|--entry\n");
         return 2;

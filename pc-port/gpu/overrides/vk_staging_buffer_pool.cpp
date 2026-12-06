@@ -118,6 +118,25 @@ void StagingBufferPool::PrewarmLarge(u64 size, MemoryType type, u32 count) {
     }
 }
 
+// ISS_PREWARM_DOWNLOAD_RING=1 (2026-12-05, docs/engasgos-restantes-20261205.md; called by
+// BufferCache's constructor): the HostCached ring (downloads) is first used in play by a
+// synchronous readback; its first use creates 5 blocks of 16 MB with dedicated allocations on the
+// command processor (gs1 frame 2275: 12 CP samples in vmaCreateBuffer < StreamBuffer <
+// RequestFromRing, a 37 ms frame). Made here at startup instead, the same blocks.
+size_t StagingBufferPool::PrewarmRing(MemoryType type) {
+    Ring& ring = rings[u32(type)];
+    if (!ring.blocks.empty()) return 0;
+    const size_t count = std::min<size_t>(RingKeepBlocks(), 4) + 1;
+    for (size_t i = 0; i < count; ++i)
+        ring.blocks.emplace_back(Block{
+            .buffer = std::make_unique<VideoCore::StreamBuffer>(instance, scheduler, type,
+                                                                BLOCK_SIZE),
+            .last_used_frame = frame,
+        });
+    ring.current = 0;
+    return count;
+}
+
 StagingBufferRef StagingBufferPool::RequestFromRing(Ring& ring, u64 size, u64 alignment,
                                                     MemoryType type, bool unsynchronized) {
     Block* best{};
@@ -220,7 +239,9 @@ StagingBufferRef StagingBufferPool::RequestLarge(u64 size, MemoryType type, bool
     best->tick = scheduler.CurrentTick();
     best->last_used_frame = frame;
     best->held = deferred;
-    best->prewarmed = false;
+    // A prewarmed buffer stays prewarmed (never trimmed): the large uploads of a loading screen
+    // or an area change come minutes apart, and making the 256 MB staging again cost 150 ms
+    // each, on the command processor (2026-11-25).
 
     VideoCore::Buffer& buffer = *best->buffer;
     StagingBufferRef ref{

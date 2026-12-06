@@ -20,6 +20,7 @@
 #include "common/perf_stats.h"
 #include "common/thread.h"
 #include "runtime_timeline.h"
+#include "cp_path_cycles.h"
 #include "imgui/renderer/texture_manager.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -447,6 +448,7 @@ void Scheduler::SyncRecorder() {
     if (!recorder_thread.joinable()) {
         return;
     }
+    const iss::cp_path::Scope cp_path_scope{iss::cp_path::RecorderSync};
     DispatchStream();
     std::unique_lock lk{recorder_mutex};
     recorder_idle_cv.wait(lk, [this] { return recorder_jobs.empty() && !recorder_busy; });

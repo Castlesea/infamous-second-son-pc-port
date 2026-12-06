@@ -10,6 +10,16 @@ The base pack keeps its own indexes and bytes. Sources are read-only. Lineages
 whose profile.bin differs, metadata with another binary version, and pipeline
 keys with another serialized size are skipped (counted in selection.json).
 No driver binaries are copied.
+
+--lineage-library PACK (2026-11-25): the library the lineages ran with (the release's recipes).
+A session's pipelines that use stages of that library name them by the library's own
+permutation hashes, and the cache holds no copy of those stages, so they were dropped from
+every merge (308 of 379 graphics keys of one session). They are kept when:
+  - the lineage ran with that library only: every line of its library-used.txt (written by
+    gpu/pipeline_library.cpp since 2026-11-25) names the sha256 of PACK's manifest.json;
+  - the base pack holds each such stage under the same hash with the same metadata (the base
+    kept the library's numbering: library-v4 holds all 11,163 stages of the 10-19 recipes).
+Lineages without the stamp, or with another library in it, keep the old behaviour.
 """
 import argparse
 import hashlib
@@ -72,13 +82,28 @@ class Merged:
         self.content = {}     # (program, sha(meta_body), sha(spv)) -> index
         self.keys = {}        # serialized key bytes -> kind
         self.stats = {}
+        self.base_meta = {}   # identity -> sha(meta body) of the base pack's stages
+        self.library_ids = set()  # --lineage-library stages the base holds identically
 
     def count(self, source, what, n=1):
         self.stats.setdefault(source, {}).setdefault(what, 0)
         self.stats[source][what] += n
 
-    def add_lineage(self, source, files, keep_indexes):
-        """Adds one lineage; returns nothing. keep_indexes asserts the base pack's own numbering."""
+    def set_library(self, library_files):
+        """The --lineage-library pack: its stages the base holds under the same hash and bytes."""
+        for name, meta in library_files.items():
+            if not name.endswith('.meta') or len(meta) < 24:
+                continue
+            identity = struct.unpack_from('<Q', meta, 8)[0]
+            if self.base_meta.get(identity) == sha(meta[24:]):
+                self.library_ids.add(identity)
+            else:
+                self.count('library', 'stage_not_in_base_identically')
+        self.count('library', 'stages_usable', len(self.library_ids))
+
+    def add_lineage(self, source, files, keep_indexes, library_ok=False):
+        """Adds one lineage; returns nothing. keep_indexes asserts the base pack's own numbering.
+        library_ok: the lineage ran with the --lineage-library pack only (its stamp)."""
         remap = {}  # old identity hash -> new identity hash
         for name, spv in sorted(files.items()):
             if not name.endswith('.spv'):
@@ -97,6 +122,8 @@ class Merged:
                 self.count(source, f'skip_meta_v{version}_b{binary}')
                 continue
             body = meta[24:]
+            if keep_indexes:
+                self.base_meta[identity] = sha(body)
             content = (program, sha(body), sha(spv))
             perms = self.perms.setdefault(program, [])
             # The base pack keeps every slot it has, even two slots with equal content.
@@ -117,6 +144,14 @@ class Merged:
             else:
                 self.count(source, 'perm_shared')
             remap[identity] = hash_combine(program, index)
+
+        def resolve(stage):
+            if stage in remap:
+                return remap[stage]
+            if library_ok and stage in self.library_ids:
+                return stage  # the library's stage, which the base holds identically
+            return None
+
         for name, data in sorted(files.items()):
             if not name.endswith('.key'):
                 continue
@@ -132,21 +167,25 @@ class Merged:
                     self.count(source, 'skip_compute_key_size')
                     continue
                 (stage,) = struct.unpack_from('<Q', data, 8)
-                if stage not in remap:
+                if resolve(stage) is None:
                     self.count(source, 'skip_key_missing_stage')
                     continue
+                if stage not in remap:
+                    self.count(source, 'key_uses_library_stage')
                 new = bytearray(data)
-                struct.pack_into('<Q', new, 8, remap[stage])
+                struct.pack_into('<Q', new, 8, resolve(stage))
             else:
                 if len(data) < self.graphics_key_size:
                     self.count(source, 'skip_graphics_key_size')
                     continue
                 stages = struct.unpack_from('<6Q', data, 8)
-                if any(h and h not in remap for h in stages):
+                if any(h and resolve(h) is None for h in stages):
                     self.count(source, 'skip_key_missing_stage')
                     continue
+                if any(h and h not in remap for h in stages):
+                    self.count(source, 'key_uses_library_stage')
                 new = bytearray(data)
-                struct.pack_into('<6Q', new, 8, *[remap[h] if h else 0 for h in stages])
+                struct.pack_into('<6Q', new, 8, *[resolve(h) if h else 0 for h in stages])
             new = bytes(new)
             if new in self.keys:
                 self.count(source, 'key_shared')
@@ -184,6 +223,8 @@ def main():
                    help='cache directory holding profile.bin/.meta/.spv/.key (CUSA00004 folder)')
     p.add_argument('--output', type=Path)
     p.add_argument('--dry-run', action='store_true')
+    p.add_argument('--lineage-library', type=Path,
+                   help='the library pack the lineages ran with (see the module notes)')
     p.add_argument('--generation', type=int, default=0, choices=(0, 1, 2),
                    help='cache generation to read from the lineages (0: the newest present)')
     a = p.parse_args()
@@ -191,18 +232,29 @@ def main():
     base_files, profile = read_pack(a.base)
     # Same minimum as pipeline_library.cpp (GraphicsKeyMinBytes): key struct + variable sdata.
     merged = Merged(min(len(d) for n, d in base_files.items() if n.startswith('g_')))
-    sources = [('base', base_files, True)]
+    merged.add_lineage('base', base_files, True)
+    library_sha = None
+    if a.lineage_library:
+        library_files, _ = read_pack(a.lineage_library)
+        library_sha = sha((a.lineage_library / 'manifest.json').read_bytes())
+        merged.set_library(library_files)
     skipped = []
+    used = 0
     for lineage in a.lineage:
         lineage = lineage.resolve()
         prof = lineage / 'profile.bin'
         if not prof.is_file() or prof.read_bytes() != profile:
             skipped.append(str(lineage))
             continue
-        sources.append((str(lineage), read_dir(lineage, a.generation), False))
-
-    for source, files, keep in sources:
-        merged.add_lineage(source, files, keep)
+        library_ok = False
+        stamp = lineage / 'library-used.txt'
+        if library_sha and stamp.is_file():
+            shas = {line.split()[0] for line in stamp.read_text(encoding='utf-8', errors='replace').splitlines()
+                    if line.strip()}
+            library_ok = shas == {library_sha}
+            merged.count(str(lineage), 'library_stamp_matches' if library_ok else 'library_stamp_other')
+        merged.add_lineage(str(lineage), read_dir(lineage, a.generation), False, library_ok)
+        used += 1
 
     out_files = merged.files()
     n_compute = sum(n.startswith('c_') for n in out_files)
@@ -211,7 +263,7 @@ def main():
     summary = dict(programs=n_programs, permutations=sum(n.endswith('.spv') for n in out_files),
                    compute_keys=n_compute, graphics_keys=n_graphics,
                    bytes=sum(len(d) for d in out_files.values()),
-                   lineages_used=len(sources) - 1, lineages_skipped_profile=skipped)
+                   lineages_used=used, lineages_skipped_profile=skipped)
     print(json.dumps(summary, indent=2))
     print(json.dumps(merged.stats, indent=2))
     if a.dry_run:

@@ -27,7 +27,8 @@ namespace fs = std::filesystem;
 
 namespace iss_prepare {
 // The third line of <image>.source: bumped when the prepared image changes (launcher PreparedReady).
-extern const char* const PreparedFormat = "intel-compat-1";
+// intel-compat-2: the Intel patch keys on the eboot.bin hash, not on the linked image's size.
+extern const char* const PreparedFormat = "intel-compat-2";
 namespace {
 
 using u8 = std::uint8_t;
@@ -39,12 +40,30 @@ using Bytes = std::vector<u8>;
 
 // The eboot.bin builds the port runs: inFAMOUS Second Son 1.07 (CUSA00004 and CUSA00223 ship the
 // same one) and inFAMOUS First Light 1.04 (CUSA00897 and CUSA00575 ship the same one).
+constexpr const char* SecondSonEboot = "2d1ca79630d7bbe6fa29575f59aa7996d43071d74ac8e4f7d40137967d9039ab";
 constexpr const char* ExpectedEboots[] = {
-    "2d1ca79630d7bbe6fa29575f59aa7996d43071d74ac8e4f7d40137967d9039ab",
+    SecondSonEboot,
     "693dc18504f30ae106bcd33cbb0c1d29a3dbbdb330754ee9dc2194ca6b56e240",
 };
 
 [[noreturn]] void Fail(const std::string& why) { throw std::runtime_error(why); }
+
+// An eboot.bin whose hash is not one of ExpectedEboots: thrown before it is parsed, so the player
+// reads which build is needed instead of a parse error such as "out of bounds read" (issue #6).
+struct UnsupportedEboot : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// A path as UTF-8. path::string() converts to the ANSI code page and throws for characters it
+// lacks; the launcher reads <image>.source back as UTF-8 (Widen).
+std::string Utf8(const fs::path& path) {
+    const std::wstring& w = path.native();
+    if (w.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string s(size_t(n > 0 ? n : 0), '\0');
+    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), s.data(), n, nullptr, nullptr);
+    return s;
+}
 
 void Check(const Bytes& data, u64 offset, u64 size) {
     if (offset > data.size() || size > data.size() - offset) Fail("out of bounds read");
@@ -206,9 +225,14 @@ void ParseSelf(const Bytes& data, Module& m) {
 // prepare.module: dynamic tags, libraries, symbols and relocations.
 Module LoadModule(const fs::path& path, bool hash) {
     Module m;
-    m.path = path.string();
+    m.path = Utf8(path);
     const Bytes source = ReadFile(path);
-    if (hash) m.sha256 = Sha256Hex(source);
+    if (hash) {
+        m.sha256 = Sha256Hex(source);
+        if (std::none_of(std::begin(ExpectedEboots), std::end(ExpectedEboots),
+                         [&](const char* sha) { return m.sha256 == sha; }))
+            throw UnsupportedEboot(m.sha256);
+    }
     ParseSelf(source, m);
     const Ph* dyn = nullptr;
     const Ph* lib = nullptr;
@@ -595,14 +619,20 @@ void PatchRedZone(u8* img, uint64_t text_end) {
 // Port of iss_intel_fix.py: rewrites 96 SSE4A EXTRQ instructions for Intel CPU compatibility.
 // EXTRQ is an AMD-only instruction (STATUS_ILLEGAL_INSTRUCTION on Intel); each site is replaced by
 // a call to a software equivalent in the reserved code cave at SSE4A_CAVE.
-void PatchIntelCompat(Bytes& raw) {
-    static constexpr uint64_t IMAGE_SIZE = 0x823854DUL;
+// The patch keys on Second Son 1.07's eboot.bin hash (eboot_sha256). The eboot is the linked
+// image's first module, at offset 0, and the image is the end of the prepared file, so the sites
+// are found from the image size the file declares. Until intel-compat-2 it required that size to
+// be 0x823854D exactly, which also depends on the folder's sce_module libraries (linked after
+// the eboot): a folder with other libc.prx / libSceFios2.prx files got no patch, silently, and
+// crashed at eboot+0x8938f1 on Intel CPUs (issue #74, after the patch shipped; cause unproven).
+void PatchIntelCompat(Bytes& raw, const std::string& eboot_sha256) {
     static constexpr uint64_t SSE4A_CAVE = 0xCBF000UL, SSE4A_CAVE_END = 0xCC0600UL;
     static constexpr uint64_t TEXT_END = 0xCC55B8UL;
+    if (eboot_sha256 != SecondSonEboot) return;
     if (raw.size() < 16 || memcmp(raw.data(), "ISSPRB02", 8) != 0) return;
     uint64_t declared; memcpy(&declared, raw.data() + 8, 8);
-    if (declared != IMAGE_SIZE || raw.size() < IMAGE_SIZE) return;
-    const size_t base = raw.size() - IMAGE_SIZE;
+    if (declared < TEXT_END || raw.size() < declared) return;
+    const size_t base = raw.size() - declared;
     u8* img = raw.data() + base;
     // The reserved padding must be empty (PrepareGame already checked the eboot's hash).
     if (std::any_of(img + 0xCBEAD0, img + TEXT_END, [](u8 b) { return b != 0; })) return;
@@ -725,6 +755,19 @@ void PatchIntelCompat(Bytes& raw) {
 
 } // namespace
 
+// The SHA-256 of a file (lowercase hex), empty when it cannot be read: the shader library's
+// manifest, against the library a cache was made with (launcher PrepareCache).
+std::string FileSha256Hex(const fs::path& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return {};
+    Bytes data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    try {
+        return Sha256Hex(data);
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+
 // Prepares out_file from the game folder. progress(0..1, step) is called between the steps.
 // Returns an empty string on success, else the reason.
 std::wstring PrepareGame(const fs::path& game, const fs::path& out_file,
@@ -732,17 +775,21 @@ std::wstring PrepareGame(const fs::path& game, const fs::path& out_file,
     try {
         progress(0.05f, L"Reading eboot.bin");
         std::vector<Module> mods;
-        mods.push_back(LoadModule(game / "eboot.bin", true));
-        if (std::none_of(std::begin(ExpectedEboots), std::end(ExpectedEboots),
-                         [&](const char* sha) { return mods[0].sha256 == sha; }))
-            return L"Unsupported eboot.bin version: this port needs the decrypted retail build it was made "
-                   L"for (inFAMOUS Second Son 1.07: CUSA00004 or CUSA00223; inFAMOUS First Light 1.04: CUSA00897 or CUSA00575).";
+        try {
+            mods.push_back(LoadModule(game / "eboot.bin", true));
+        } catch (const UnsupportedEboot& e) {
+            const std::string sha = std::string(e.what()).substr(0, 12);
+            return L"Unsupported eboot.bin version (SHA-256 " + std::wstring(sha.begin(), sha.end()) +
+                   L"...): this port needs the decrypted retail build it was made for (inFAMOUS Second Son "
+                   L"1.07: CUSA00004 or CUSA00223; inFAMOUS First Light 1.04: CUSA00897 or CUSA00575). "
+                   L"Install the 1.07 / 1.04 update into the game folder.";
+        }
         progress(0.55f, L"Reading sce_module");
         mods.push_back(LoadModule(game / "sce_module" / "libc.prx", false));
         mods.push_back(LoadModule(game / "sce_module" / "libSceFios2.prx", false));
         progress(0.70f, L"Linking");
         Bytes raw = BuildLinked(mods);
-        PatchIntelCompat(raw);
+        PatchIntelCompat(raw, mods[0].sha256);
         progress(0.90f, L"Writing");
         std::error_code ec;
         fs::create_directories(out_file.parent_path(), ec);
@@ -755,7 +802,10 @@ std::wstring PrepareGame(const fs::path& game, const fs::path& out_file,
         fs::rename(tmp, out_file, ec);
         if (ec) return L"Could not write the prepared game files.";
         // The source identity, so a different game folder prepares again.
-        std::ofstream(out_file.wstring() + L".source", std::ios::trunc) << game.string() << "\n" << mods[0].sha256 << "\n" << PreparedFormat << "\n";
+        // UTF-8, as the launcher reads it (Widen): game.string() wrote the ANSI code page, so a folder
+        // named with a character such as "™" never matched and the launcher prepared again forever
+        // (issue #37).
+        std::ofstream(out_file.wstring() + L".source", std::ios::trunc) << Utf8(game) << "\n" << mods[0].sha256 << "\n" << PreparedFormat << "\n";
         progress(1.0f, L"Done");
         return {};
     } catch (const std::exception& e) {

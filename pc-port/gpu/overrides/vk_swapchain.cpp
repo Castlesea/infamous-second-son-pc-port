@@ -364,6 +364,26 @@ void Swapchain::SetSurfaceProperties() {
     if (capabilities.maxImageCount > 0) {
         image_count = std::min(image_count, capabilities.maxImageCount);
     }
+    // ISS_SWAPCHAIN_IMAGES=n (test switch, 2026-12-05, docs/engasgos-restantes-20261205.md; unset =
+    // the line above): ask for n swapchain images, clamped to what the surface allows. Hypothesis:
+    // the 37-69 ms intervals whose CP is short are the present thread blocked in the acquire
+    // (PRESENT_ACQUIRE over10) while every image is held; one more image may absorb the wait.
+    static const u32 forced_images = [] {
+        const char* p = std::getenv("ISS_SWAPCHAIN_IMAGES");
+        const int n = p && *p ? std::atoi(p) : 0;
+        return n >= 2 && n <= 8 ? u32(n) : 0u;
+    }();
+    if (forced_images) {
+        const u32 default_count = image_count;
+        image_count = std::max(forced_images, capabilities.minImageCount);
+        if (capabilities.maxImageCount > 0) {
+            image_count = std::min(image_count, capabilities.maxImageCount);
+        }
+        std::fprintf(stderr,
+                     "SWAPCHAIN_IMAGES requested=%u asked=%u default=%u surface_min=%u surface_max=%u\n",
+                     forced_images, image_count, default_count, capabilities.minImageCount,
+                     capabilities.maxImageCount);
+    }
 
     // Prefer identity transform if possible
     transform = vk::SurfaceTransformFlagBitsKHR::eIdentity;
@@ -438,6 +458,9 @@ void Swapchain::SetupImages() {
                vk::to_string(images_result));
     images = std::move(imgs);
     image_count = static_cast<u32>(images.size());
+    if (const char* p = std::getenv("ISS_SWAPCHAIN_IMAGES"); p && *p) {
+        std::fprintf(stderr, "SWAPCHAIN_IMAGES created=%u\n", image_count);
+    }
     images_view.resize(image_count);
     for (u32 i = 0; i < image_count; ++i) {
         if (images_view[i]) {

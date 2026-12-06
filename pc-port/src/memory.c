@@ -17,6 +17,13 @@ static uint64_t capacity(void){
         uint64_t requested=mb?strtoull(mb,NULL,10)*1048576u:0;
         if(!mb&&resolution&&sscanf(resolution,"%ux%u",&w,&h)==2&&(uint64_t)w*h>1920u*1080u)
             requested=UINT64_C(5632)*1048576u;
+        // ISS_HIRES_EXTRA_MB: set by native/hires_slots.cpp once ISS_HIRES_SLOTS is applied (the extra
+        // hires texture packs live in that main heap, eboot+0xe0cb30); not with ISS_DIRECT_MEMORY_MB.
+        const char *hires=getenv("ISS_HIRES_EXTRA_MB");
+        if(!mb&&hires){
+            requested=(requested?requested:UINT64_C(0x120000000))+strtoull(hires,NULL,10)*1048576u;
+            fprintf(stderr,"MEMORY direct=%lluMB (hires slots +%sMB)\n",(unsigned long long)(requested>>20),hires);
+        }
         value=requested>=UINT64_C(0x120000000)&&requested<=UINT64_C(0x400000000)?requested&~UINT64_C(0xffffff):UINT64_C(0x120000000);
     }
     return value;
@@ -198,7 +205,20 @@ int32_t GUEST_ABI memory_allocate_direct(int64_t start, int64_t end, uint64_t le
         if (!overlap) { found = 1; break; }
     }
     if (!found || allocation_count == 1024 || !ensure_backing()) {
+        const unsigned count = (unsigned)allocation_count;
         ReleaseSRWLockExclusive(&memory_lock);
+        // Logged like map_failed (the game may answer by closing itself): which limit it hit.
+        // The first 16 only, in case the game probes ranges that are expected to be full.
+        static volatile LONG logged;
+        if (InterlockedIncrement(&logged) <= 16) {
+            fprintf(stderr, "MEMORY_ALLOCATE_FAILED start=0x%llx end=0x%llx bytes=%llu alignment=%llu "
+                    "type=%d reason=%s allocations=%u\n", (unsigned long long)start,
+                    (unsigned long long)end, (unsigned long long)length, (unsigned long long)alignment,
+                    (int)type, !found ? "no free range" : count == 1024 ? "allocation table full"
+                                                            : "backing not created",
+                    count);
+            fflush(stderr);
+        }
         return ERR_AGAIN;
     }
     allocations[allocation_count++] = (Allocation){candidate, length};

@@ -97,6 +97,22 @@ static void ResetSubmissionLock(Platform::InterruptId irq) {
     cv_lock.notify_all();
 }
 
+// ISS_SUBMIT_IDLE_LOCK=1 (default 0; ported from HayatoG/iss_pc 98f295b3, "submission-lock race"):
+// sceGnmSubmitDone checks IsGpuIdle and sets submission_lock without m_wait_idle. If the GPU-idle
+// interrupt (ResetSubmissionLock) runs between the check and the store, the lock is set after its
+// reset and stays set: the next WaitGpuIdle waits for good (a freeze). With the switch the check and
+// the store run under m_wait_idle, as the reset does, and sceGnmAreSubmitsAllowed reads under it.
+static bool SubmitIdleLock() {
+    static const bool on = [] {
+        // Default on since 2026-12-05 (A/B xil1/xil2 vs xb1/xb2: same FPS); ISS_SUBMIT_IDLE_LOCK=0 turns it off.
+        const char* p = std::getenv("ISS_SUBMIT_IDLE_LOCK");
+        const bool value = !p || p[0] != '0';
+        if (value) std::fprintf(stderr, "SUBMIT_IDLE_LOCK on (submission-lock race fix)\n");
+        return value;
+    }();
+    return on;
+}
+
 static void WaitGpuIdle() {
     HLE_TRACE;
     std::unique_lock lock{m_wait_idle};
@@ -175,6 +191,10 @@ s32 PS4_SYSV_ABI sceGnmAddEqEvent(OrbisKernelEqueue eq, u64 id, void* udata) {
 
 int PS4_SYSV_ABI sceGnmAreSubmitsAllowed() {
     LOG_TRACE(Lib_GnmDriver, "called");
+    if (SubmitIdleLock()) {
+        std::scoped_lock idle_lock{m_wait_idle};
+        return submission_lock == 0;
+    }
     return submission_lock == 0;
 }
 
@@ -2549,7 +2569,14 @@ s32 PS4_SYSV_ABI sceGnmSubmitDone() {
     LOG_DEBUG(Lib_GnmDriver, "called");
     std::scoped_lock lk{m_submit_lock};
     WaitGpuIdle();
-    if (!liverpool->IsGpuIdle()) {
+    if (SubmitIdleLock()) {
+        // (ported from HayatoG/iss_pc) the idle check and the store with the reset's lock;
+        // released before SubmitDone, which may wait for the command processor.
+        std::scoped_lock idle_lock{m_wait_idle};
+        if (!liverpool->IsGpuIdle()) {
+            submission_lock = true;
+        }
+    } else if (!liverpool->IsGpuIdle()) {
         submission_lock = true;
     }
     liverpool->SubmitDone();

@@ -16,6 +16,7 @@
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <intrin.h>
 #include <windowsx.h>
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -30,6 +31,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -44,6 +46,7 @@ using namespace Gdiplus;
 
 namespace iss_prepare {
 extern const char* const PreparedFormat;
+std::string FileSha256Hex(const fs::path& path);
 std::wstring PrepareGame(const fs::path& game, const fs::path& out_file,
                          const std::function<void(float, const wchar_t*)>& progress);
 }
@@ -101,8 +104,10 @@ std::vector<Setting> g_settings = {
     // Shown only with Upscaling on (SettingShown).
     {"upscale_quality", L"Upscaling quality", L"Native: full size (with DLSS = DLAA). Quality 67%, Balanced 58%, Perf. 50%.",
      {{L"Native", "1"}, {L"Quality", "0.667"}, {L"Balanced", "0.58"}, {L"Performance", "0.5"}}, TabGraphics},
-    {"shader_mode", L"Shader compilation", L"Wait: no missing objects. Skip: smoother, brief pop-in.",
-     {{L"Wait", "0"}, {L"Skip", "1"}}, TabGraphics},
+    // Skip first, the default (2026-11-25, city route with the pad robot): frames over 33 ms
+    // 38 -> 14 and the worst 137 -> 69 ms against Wait; a choice already saved is kept.
+    {"shader_mode", L"Shader compilation", L"Skip: smoother, brief pop-in. Wait: no missing objects.",
+     {{L"Skip", "1"}, {L"Wait", "0"}}, TabGraphics},
     {"fov", L"Field of view", L"100%: the game's own. Higher shows more around the camera.",
      {{L"100%", "100"}, {L"105%", "105"}, {L"110%", "110"}, {L"115%", "115"}, {L"120%", "120"},
       {L"130%", "130"}, {L"90%", "90"}},
@@ -138,6 +143,16 @@ std::vector<Setting> g_settings = {
      {{L"On", "1"}, {L"Off", "0"}}, TabGame},
     {"stick_swipe", L"Touchpad swipes on the right stick", L"Hold a touchpad button (View) and push the stick to swipe.",
      {{L"On", "1"}, {L"Off", "0"}}, TabGame},
+    // src/pad.c ISS_PAD_DEADZONE (issues #17, #31): Off = the game's own dead zone only.
+    {"stick_deadzone", L"Stick dead zone", L"Raise it if Delsin or the camera moves with the sticks untouched.",
+     {{L"Off", "0"}, {L"5%", "5"}, {L"10%", "10"}, {L"15%", "15"}, {L"20%", "20"}, {L"25%", "25"}},
+     TabGame},
+    // gpu/overrides/vk_graphics_pipeline.cpp ISS_DOF / ISS_MOTION_BLUR (issues #79, #81): the value
+    // is two digits, depth of field then motion blur (1 = on). One row for both: a sixth row would
+    // push BACK off the 600 unit window. The first choice (the default) keeps the game's look.
+    {"blur_effects", L"Blur effects", L"Depth of field (distant blur) and motion blur. On: the game's own look.",
+     {{L"All on", "11"}, {L"No depth of field", "01"}, {L"No motion blur", "10"}, {L"All off", "00"}},
+     TabGame},
 };
 
 // The games the port runs. Each has its own files under user\ (its game folder, settings,
@@ -518,8 +533,11 @@ const char* const kGameEnvironment[][2] = {
     {"ISS_NATIVE_SHADOW_VERIFY", "0"}, {"ISS_NATIVE_VERIFY", "0"}, {"ISS_PARALLEL_RENDER", "1"},
     {"ISS_PIPELINE_EVENTS", "0"}, {"ISS_PIPELINE_STATE_REUSE", "0"},
     {"ISS_PIPELINE_STATE_REUSE_STATS", "0"}, {"ISS_PIPELINE_STATE_REUSE_VERIFY", "0"},
-    {"ISS_PRELOAD_BACKGROUND", "1"}, {"ISS_PREWARM_LARGE_UPLOAD", "0"},
+    {"ISS_PRELOAD_BACKGROUND", "1"}, {"ISS_PREWARM_LARGE_UPLOAD", "1"},
     {"ISS_PROBE_HOST_IMPORT", "0"}, {"ISS_READBACK_DIAG", "0"},
+    // gpu/witness_record.inl: the descriptors of each pipeline compiled in play, appended to
+    // <cache>/<serial>-witnesses.jsonl, for the precompile job generator's variant table.
+    {"ISS_RECORD_WITNESSES", "1"},
     {"ISS_REAL_OCCLUSION", "1"}, {"ISS_RENDER_REUSE", "1"}, {"ISS_RING_BARRIERS", "1"},
     {"ISS_SECONDARY_BATCH_PROBE", "0"}, {"ISS_SMALL_READ_MEMO", "0"}, {"ISS_SPEC_TRANSLATE", "1"},
     {"ISS_STAGE_MEMO", "1"}, {"ISS_STAGE_MEMO_LOOSE", "1"}, {"ISS_STAGE_MEMO_TEXEL", "1"},
@@ -668,6 +686,8 @@ bool CacheOwnerAlive(const fs::path& work) {
     return alive;
 }
 
+fs::path ShaderLibrary(); // below
+
 // PLAY: current becomes the session's cache (renamed, so it takes no time however big it is).
 // Empty when a game still runs on the session's cache (it is left alone).
 fs::path PrepareCache(bool library, const std::function<void(float)>& progress = {}) {
@@ -689,6 +709,27 @@ fs::path PrepareCache(bool library, const std::function<void(float)>& progress =
     const fs::path seed = g_game_info->second_son_art ? PathOption("shader_seed", g_root / "shaders" / "seed")
                                                       : fs::path();
     const std::string title = g_game_info->title_id;
+    // A cache made with another shader library is set aside and a new one starts (2026-11-26:
+    // the recipes of 2026-11-25 over a cache made with those of 2026-10-19 closed the game in
+    // 35-65 s, reproducibly: the cache's own shader programs and the library's permutations of
+    // them do not mix). The game writes the library it ran with to library-used.txt
+    // (gpu/pipeline_library.cpp); a cache without that file was made by an older release, with
+    // an unknown library. The last one set aside is kept as previous-library.
+    if (library && fs::is_regular_file(current / title / "profile.bin", ec)) {
+        const std::string sha = iss_prepare::FileSha256Hex(ShaderLibrary() / "manifest.json");
+        std::string stamp;
+        {
+            std::ifstream f(current / title / "library-used.txt", std::ios::binary);
+            stamp.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        }
+        if (!sha.empty() && stamp.find(sha) == std::string::npos) {
+            if (fs::exists(lineage / "previous-library", ec))
+                fs::rename(lineage / "previous-library", lineage / ("old-library-" + tag), ec);
+            fs::rename(current, lineage / "previous-library", ec);
+            // The rollback base belongs to the cache set aside.
+            fs::rename(lineage / "rollback", lineage / ("old-rollback-" + tag), ec);
+        }
+    }
     if (!fs::is_regular_file(current / title / "profile.bin", ec)) {
         fs::remove_all(current, ec);
         fs::create_directories(current / title, ec);
@@ -883,6 +924,88 @@ fs::path ShaderLibrary() {
                           : g_root / "shaders" / "recipes");
 }
 
+// Whether the prepared image carries the Intel EXTRQ patch (prepare_game.cpp PatchIntelCompat),
+// read from the image itself so installs prepared before this check report too. The image (the
+// size its header declares) ends the file and starts with the eboot; for Second Son 1.07 (the
+// eboot hash on the second line of <image>.source) its first patched site (0x890a77) holds a jmp
+// (0xE9) once patched, else the EXTRQ's 0x66 prefix. First Light has no patch.
+std::string IntelPatchState(const fs::path& image) {
+    constexpr unsigned long long FirstSite = 0x890a77ULL;
+    std::string source, sha;
+    {
+        std::ifstream s(image.wstring() + L".source");
+        std::getline(s, source);
+        std::getline(s, sha);
+    }
+    std::ifstream f(image, std::ios::binary);
+    char head[16]{};
+    if (!f.read(head, sizeof(head)) || std::memcmp(head, "ISSPRB02", 8) != 0) return "unknown (not a prepared image)";
+    unsigned long long declared = 0;
+    std::memcpy(&declared, head + 8, 8);
+    f.seekg(0, std::ios::end);
+    const unsigned long long size = (unsigned long long)f.tellg();
+    char text[128];
+    if (sha != "2d1ca79630d7bbe6fa29575f59aa7996d43071d74ac8e4f7d40137967d9039ab") {
+        std::snprintf(text, sizeof(text), "not applicable (eboot %.12s, not Second Son 1.07)", sha.c_str());
+        return text;
+    }
+    if (declared <= FirstSite || size < declared) {
+        std::snprintf(text, sizeof(text), "unknown (image size %#llx)", declared);
+        return text;
+    }
+    f.seekg(std::streamoff(size - declared + FirstSite));
+    char byte = 0;
+    if (!f.read(&byte, 1)) return "unknown (unreadable)";
+    if ((unsigned char)byte == 0xE9) return "applied";
+    std::snprintf(text, sizeof(text), "MISSING (byte %02x at the first site)", (unsigned char)byte);
+    return text;
+}
+
+// Whether a path survives the ANSI code page: the game (src/files.c, saves.c) and the renderer
+// open their paths with the narrow Windows calls (getenv + CreateFileA), so a character the code
+// page lacks (Cyrillic on a Western system, CJK, ...) turns into '?' and nothing is found.
+bool AnsiSafe(const std::wstring& w) {
+    if (w.empty()) return true;
+    BOOL lossy = FALSE;
+    const UINT cp = GetACP();
+    if (cp == CP_UTF8) return true;
+    const int n = WideCharToMultiByte(cp, WC_NO_BEST_FIT_CHARS, w.data(), int(w.size()), nullptr, 0, nullptr, &lossy);
+    return n > 0 && !lossy;
+}
+
+// Checks before PLAY that would otherwise end in a crash with no explanation. Empty when fine.
+// - The folders' paths (AnsiSafe).
+// - Second Son's art\cache\all_shaders.xpps (issue #77, and the "crash after the logos" reports
+//   that link to it): many circulating 1.07 dumps have the file at the right size (636,272 bytes)
+//   with its shader items zeroed, and the game crashes at eboot+0x44b3ed on its first frame when
+//   a startup lookup of the name 0x27E19C68A92873B4 finds nothing (in every port). A good 1.07 file
+//   holds that name at 0x1e3a0 (checked on a working dump, SHA-256 5dd28b67...). Only that exact
+//   size is checked; another size is left alone. launcher.ini skip_game_file_check=1 skips it.
+std::wstring GameFilesProblem() {
+    if (!AnsiSafe(g_game_dir))
+        return L"The game folder's path has characters this port cannot open yet. Move or rename it so "
+               L"the path uses only Latin letters, digits and spaces (for example C:\\Games\\inFAMOUS).";
+    if (!AnsiSafe(g_root.wstring()))
+        return L"The port's folder path has characters this port cannot open yet. Move it to a folder "
+               L"whose path uses only Latin letters, digits and spaces (for example C:\\Games\\ISS-Port).";
+    if (!g_game_info->second_son_art) return {};
+    if (const auto skip = g_extra.find("skip_game_file_check"); skip != g_extra.end() && skip->second == "1")
+        return {};
+    std::wstring result;
+    std::error_code ec;
+    const fs::path pack = fs::path(g_game_dir) / "art" / "cache" / "all_shaders.xpps";
+    if (!fs::is_regular_file(pack, ec) || fs::file_size(pack, ec) != 636272) return result;
+    std::ifstream f(pack, std::ios::binary);
+    unsigned long long name = 0;
+    f.seekg(0x1e3a0);
+    if (!f.read(reinterpret_cast<char*>(&name), sizeof(name))) return result;
+    if (name != 0x27E19C68A92873B4ULL)
+        result = L"Your game files are damaged: art\\cache\\all_shaders.xpps has the right size but is missing "
+                 L"shaders, and the game would crash right after the logos. This comes from old dumping tools "
+                 L"(many shared 1.07 copies have it). Make a new dump of the game with current tools.";
+    return result;
+}
+
 // Starts the game, with the session's shader cache already made (PrepareCache, on PLAY's worker
 // thread). Empty on success, else what went wrong.
 std::wstring LaunchGame(HWND notify) {
@@ -927,6 +1050,10 @@ std::wstring LaunchGame(HWND notify) {
     env[L"ISS_SAVE_ROOT"] = saves.wstring();
     env[L"ISS_PIPELINE_CACHE_ROOT"] = g_session.cache_work.wstring();
     if (g_session.library) env[L"ISS_PIPELINE_LIBRARY"] = library.wstring();
+    // First-start precompile (gpu/precompile_jobs.inl): a job file made from the player's own game
+    // files (HayatoG/iss_pc's generator, pc-port/out/precompile/xpps-tool), when one is there.
+    if (const fs::path jobs = g_user / "precompile" / "eu.jobs"; fs::is_regular_file(jobs, ec))
+        env[L"ISS_PRECOMPILE_JOBS_FILE"] = jobs.wstring();
     env[L"SHADPS4_FRAME_CSV"] = (g_session.log_dir / "frames.csv").wstring();
     env[L"ISS_STOP_FILE"] = (g_session.log_dir / "stop.request").wstring();
     // Settings.
@@ -957,6 +1084,12 @@ std::wstring LaunchGame(HWND notify) {
     env[L"ISS_LANGUAGE"] = Widen(SettingValue("language"));
     env[L"ISS_PAD_STICK_SPRAY"] = Widen(SettingValue("stick_spray"));
     env[L"ISS_PAD_STICK_SWIPE"] = Widen(SettingValue("stick_swipe"));
+    env[L"ISS_PAD_DEADZONE"] = Widen(SettingValue("stick_deadzone"));
+    {
+        const std::string blur = SettingValue("blur_effects");
+        env[L"ISS_DOF"] = blur.size() == 2 && blur[0] == '0' ? L"0" : L"1";
+        env[L"ISS_MOTION_BLUR"] = blur.size() == 2 && blur[1] == '0' ? L"0" : L"1";
+    }
     // Started from Steam, its Fossilize layer records every pipeline the game creates (thousands:
     // 300 MB in 30 s, ~100 ms per frame of pipeline creation and second-long stalls). The port
     // keeps its own pipeline cache, so the layer is turned off for the game.
@@ -976,6 +1109,21 @@ std::wstring LaunchGame(HWND notify) {
                              FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     HANDLE err = CreateFileW((g_session.log_dir / "stderr.log").c_str(), GENERIC_WRITE,
                              FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (err != INVALID_HANDLE_VALUE) {
+        // First line of the log (issue #74): the CPU vendor and whether the prepared image has
+        // the Intel EXTRQ patch, so an Intel crash report shows at once if it was missing. The
+        // game's output follows it.
+        int regs[4]{};
+        __cpuid(regs, 0);
+        char vendor[13]{};
+        std::memcpy(vendor, &regs[1], 4);
+        std::memcpy(vendor + 4, &regs[3], 4);
+        std::memcpy(vendor + 8, &regs[2], 4);
+        const std::string line =
+            std::string("LAUNCHER cpu=") + vendor + " intel_patch=" + IntelPatchState(image) + "\n";
+        DWORD written = 0;
+        WriteFile(err, line.data(), DWORD(line.size()), &written, nullptr);
+    }
     STARTUPINFOW si{sizeof(si)};
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
@@ -2087,6 +2235,11 @@ void Activate(int id) {
             return;
         }
         if (!g_cache_ready) {
+            // Before the shader cache is set up for a session that could not start.
+            if (const std::wstring why = GameFilesProblem(); !why.empty()) {
+                SetStatus(why);
+                return;
+            }
             StartSession();
             return;
         }
@@ -2747,10 +2900,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     if (game && game != g_game_info) SelectGame(game);
     if (play_at_start && CheckGameDir(g_game_dir).empty() && PreparedReady()) {
         std::error_code ec;
-        g_session.cache_work = PrepareCache(fs::is_regular_file(ShaderLibrary() / "manifest.json", ec));
-        const std::wstring why = g_session.cache_work.empty()
-                                     ? L"The game is already running. Close it before playing again."
-                                     : LaunchGame(nullptr);
+        std::wstring why = GameFilesProblem();
+        if (why.empty()) {
+            g_session.cache_work = PrepareCache(fs::is_regular_file(ShaderLibrary() / "manifest.json", ec));
+            why = g_session.cache_work.empty() ? L"The game is already running. Close it before playing again."
+                                               : LaunchGame(nullptr);
+        }
         DWORD code = 0;
         if (why.empty()) {
             WaitForSingleObject(g_game, INFINITE);

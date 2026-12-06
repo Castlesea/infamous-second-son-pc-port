@@ -412,7 +412,12 @@ static np::DrawResult Record(np::Segment& s, void* regs_ptr, u64 key, const u32*
             // Read first: an arena created or migrated after it changes the generation.
             const u64 arena_gen = cache.ArenaBindingGeneration();
             const auto arena = cache.PeekPublishedArena(address, u32(size));
-            if (!arena) return miss(MissBuffer);
+            if (!arena) {
+                // ISS_NATIVE_COMPUTE_PREFAULT=1 (ported from HayatoG/iss_pc 98f295b3): as the
+                // native passes do, ask the command processor to make the range resident.
+                if (NativePasses::ComputePrefaultOn()) NativePasses::QueueArenaMiss(address, size);
+                return miss(MissBuffer);
+            }
             range.buffer = arena.arena;
             range.offset = arena.offset;
             range.arena = true;

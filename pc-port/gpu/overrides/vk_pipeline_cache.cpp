@@ -59,6 +59,9 @@ extern std::atomic<unsigned> g_preload_entries, g_preload_total;
 extern std::atomic<int> g_preload_phase;
 }
 
+#include <unordered_set>
+#include "witness_record.inl"
+
 namespace Vulkan {
 
 /// ISS_AOT_COMPUTE state (StartAotCompute, below).
@@ -154,6 +157,12 @@ struct AotCompute {
     std::vector<Result> ready;
     std::atomic<u32> num_ready{0};
     std::atomic<u64> compiled{0}, failed{0}, known{0}, adopted{0}, dropped{0}, stateful{0};
+    /// Entries whose code no longer matches the game files (from HayatoG/iss_pc, 2026-11-15):
+    /// skipped; the index made by the port (ISS_AOT_COMPUTE=auto) is then removed so the next
+    /// start builds it again.
+    std::atomic<u64> stale{0};
+    std::atomic<bool> stale_reported{false};
+    std::string auto_index_path; ///< empty unless the index is the port's own (auto)
     std::array<std::atomic<u64>, 5> why{}; // stateful: images, samplers, fmasks, formatted, unknown V#
     std::atomic<u64> translate_ns{0}, pipeline_ns{0};
     std::atomic<u32> running{0};
@@ -201,6 +210,9 @@ extern "C" __declspec(dllexport) void iss_gpu_file_opened(const char* guest_path
 
 namespace Vulkan {
 
+// vk_pipeline_serialization.cpp: indices of permutations made in play (2026-12-05).
+size_t FreePermutationIndex(u64 pgm_hash, size_t from);
+void MarkPlayedPermutation(u64 perm_hash);
 
 /**
  * Worker threads creating the Vulkan pipeline objects whose compilation was deferred, so the
@@ -1635,6 +1647,7 @@ void PipelineCache::StartAotCompute(const char* index_value) {
     }
     auto state = std::make_unique<AotCompute>();
     state->device = instance.GetDevice();
+    if (index_value && std::string_view{index_value} == "auto") state->auto_index_path = index_string;
     u32 count;
     std::memcpy(&count, bytes.data() + 8, 4);
     size_t at = 12;
@@ -1734,6 +1747,39 @@ void PipelineCache::StartAotCompute(const char* index_value) {
                     s->failed.fetch_add(1, std::memory_order_relaxed);
                     s->state[i].store(4, std::memory_order_relaxed);
                     continue;
+                }
+                // The code must still be this shader: an index made before the game files changed
+                // (an update copied over the folder) points at other bytes, which the recompiler
+                // crashed on (HayatoG/iss_pc, First Light 1.04 report). A shader starts with
+                // s_mov_b32 vcc_hi (0xBEEB03FF), k-1; its OrbShdr footer k*8 bytes after the start
+                // holds the hash at +16 (as BuildShaderIndex reads it).
+                {
+                    bool same = e.dwords >= 2 && code[0] == 0xBEEB03FFu && code[1] < (1u << 20);
+                    if (same) {
+                        char header[24]{};
+                        u64 hash{};
+                        same = _fseeki64(pack, s64(e.offset) + s64(code[1] + 1) * 8, SEEK_SET) == 0 &&
+                               std::fread(header, 1, sizeof(header), pack) == sizeof(header) &&
+                               std::memcmp(header, "OrbShdr", 7) == 0 &&
+                               (std::memcpy(&hash, header + 16, 8), hash == e.hash);
+                    }
+                    if (!same) {
+                        s->stale.fetch_add(1, std::memory_order_relaxed);
+                        s->failed.fetch_add(1, std::memory_order_relaxed);
+                        s->state[i].store(4, std::memory_order_relaxed);
+                        if (!s->stale_reported.exchange(true)) {
+                            std::error_code ec;
+                            const bool removed = !s->auto_index_path.empty() &&
+                                                 std::filesystem::remove(s->auto_index_path, ec);
+                            std::fprintf(stderr,
+                                         "AOT_COMPUTE index out of date: shader %llx does not match %s "
+                                         "(game files changed since it was made); such shaders are "
+                                         "skipped%s\n",
+                                         (unsigned long long)e.hash, e.path.c_str(),
+                                         removed ? ", the index is removed and made again next start" : "");
+                        }
+                        continue;
+                    }
                 }
                 AmdGpu::ComputeProgram cs{};
                 const u32 settings[2] = {e.rsrc1, e.rsrc2};
@@ -2281,11 +2327,12 @@ void PipelineCache::DrainAot() {
             s->reported = true;
             std::fprintf(stderr,
                          "AOT_COMPUTE done in %.1f s: compiled=%llu adopted=%llu dropped=%llu "
-                         "failed=%llu stateful=%llu cached_or_reached=%llu translate=%.1f ms "
-                         "pipeline=%.1f ms avg\n",
+                         "failed=%llu (out of date %llu) stateful=%llu cached_or_reached=%llu "
+                         "translate=%.1f ms pipeline=%.1f ms avg\n",
                          double(Common::Perf::NowNs() - s->start_ns) / 1e9,
                          (unsigned long long)s->compiled.load(), (unsigned long long)s->adopted.load(),
                          (unsigned long long)s->dropped.load(), (unsigned long long)s->failed.load(),
+                         (unsigned long long)s->stale.load(),
                          (unsigned long long)s->stateful.load(), (unsigned long long)s->known.load(),
                          s->translate_ns.load() / 1e6 / std::max<u64>(1, s->compiled.load()),
                          s->pipeline_ns.load() / 1e6 / std::max<u64>(1, s->compiled.load()));
@@ -2656,11 +2703,18 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     // hashing the key and probing the map.
     const bool key_memo =
         Common::Perf::GetTuning().pipeline_key_memo.load(std::memory_order_relaxed);
-    if (key_memo && last_graphics_pipeline != nullptr && last_graphics_key == graphics_key) {
+    if (key_memo && last_graphics_pipeline != nullptr && last_graphics_key == graphics_key &&
+        !last_graphics_pipeline->Failed()) {
         Common::Perf::Add(Common::Perf::PipelineKeyMemoHits);
         return remember(last_graphics_pipeline);
     }
-    const auto [it, is_new] = graphics_pipelines.try_emplace(graphics_key);
+    auto [it, is_new] = graphics_pipelines.try_emplace(graphics_key);
+    if (!is_new && it->second && it->second->Failed()) [[unlikely]] {
+        // A preloaded entry the driver refused (GraphicsPipeline::Failed): made again below from
+        // this draw's state. The refused object stays alive: another thread may hold it.
+        failed_graphics_pipelines.push_back(std::move(it.value()));
+        is_new = true;
+    }
     if (!is_new) {
         last_graphics_key = graphics_key;
         last_graphics_pipeline = it->second.get();
@@ -2742,8 +2796,78 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         last_graphics_key = graphics_key;
         last_graphics_pipeline = pipeline;
 
+        // ISS_NEW_PIPELINE_KEYS=1 (diagnosis, 2026-12-05): each new graphics pipeline's whole key
+        // with its shaders, to diff the keys of one shader pair compiled more than once a session
+        // (the full screen passes the recording thread waits 11-30 ms for).
+        static const bool key_log = [] {
+            const char* p = std::getenv("ISS_NEW_PIPELINE_KEYS");
+            return p && p[0] == '1';
+        }();
+        if (key_log) {
+            u64 vs = 0, ps = 0;
+            for (const auto* stage : pipeline->GetStages()) {
+                if (!stage) continue;
+                if (stage->sw_stage == Shader::SwStage::Vertex) vs = stage->pgm_hash;
+                else if (stage->sw_stage == Shader::SwStage::Fragment) ps = stage->pgm_hash;
+            }
+            std::string bytes;
+            const auto* raw = reinterpret_cast<const u8*>(&graphics_key);
+            for (std::size_t b = 0; b < sizeof(graphics_key); ++b) bytes += fmt::format("{:02x}", raw[b]);
+            std::fprintf(stderr, "NEW_PIPELINE_KEY frame=%llu vs=%llx ps=%llx key=%s\n",
+                         (unsigned long long)Common::Perf::GuestFrameCounter().load(std::memory_order_relaxed),
+                         (unsigned long long)vs, (unsigned long long)ps, bytes.c_str());
+            // The specialization of each stage's permutation (what makes one shader several).
+            const auto hex = [](const auto& v) {
+                std::string h;
+                const auto* p = reinterpret_cast<const u8*>(&v);
+                for (std::size_t b = 0; b < sizeof(v); ++b) h += fmt::format("{:02x}", p[b]);
+                return h;
+            };
+            for (u32 slot = 0; slot < MaxShaderStages; ++slot) {
+                const auto* info = infos[slot];
+                if (!info) continue;
+                Program* program = FindProgram(info->pgm_hash);
+                if (!program) continue;
+                u32 perm = ~0u;
+                for (u32 i = 0; i < program->modules.size(); ++i)
+                    if (HashCombine(info->pgm_hash, u64{i}) == graphics_key.stage_hashes[slot]) perm = i;
+                if (perm == ~0u) {
+                    std::fprintf(stderr, "NEW_PIPELINE_SPEC slot=%u hash=%llx perm=? of %zu\n", slot,
+                                 (unsigned long long)info->pgm_hash, program->modules.size());
+                    continue;
+                }
+                const auto& s = program->modules[perm].spec;
+                const auto& rt = s.runtime_info;
+                std::string t = fmt::format("props={}/{}/{}", rt.props.num_user_data,
+                                            rt.props.num_input_vgprs, rt.props.num_allocated_vgprs);
+                if (rt.hw_stage == Shader::HwStage::Fragment) {
+                    const auto& fs = rt.hw.fs;
+                    t += " cb=";
+                    for (const auto& c : fs.color_buffers) t += hex(c) + ",";
+                    t += fmt::format(" ns={} mrtz={} in={} en={} addr={} dsb={}", fs.num_samples,
+                                     fs.mrtz_mask, fs.num_inputs, hex(fs.en_flags), hex(fs.addr_flags),
+                                     fs.dual_source_blending);
+                }
+                t += " img=";
+                for (const auto& i : s.images)
+                    t += fmt::format("{}{}{}{}:{}:{}:{},", u32(i.type), int(i.is_integer), int(i.is_storage),
+                                     int(i.is_srgb), hex(i.dst_select), u32(i.num_conversion), i.num_bindings);
+                t += " buf=";
+                for (const auto& b : s.buffers)
+                    t += fmt::format("{}:{}{}:{}/{},", u32(b.stride), u32(b.is_formatted),
+                                     u32(b.swizzle_enable), u32(b.data_format), u32(b.num_format));
+                t += " smp=";
+                for (const auto& x : s.samplers)
+                    t += fmt::format("{}{},", u32(x.force_unnormalized), u32(x.force_degamma));
+                t += fmt::format(" fmask={} attribs={} bits={}", s.fmasks.size(), s.vs_attribs.size(),
+                                 s.bitset.count());
+                std::fprintf(stderr, "NEW_PIPELINE_SPEC slot=%u hash=%llx perm=%u of %zu %s\n", slot,
+                             (unsigned long long)info->pgm_hash, perm, program->modules.size(), t.c_str());
+            }
+        }
         RegisterPipelineData(graphics_key, pipeline_hash, sdata);
         ++num_new_pipelines;
+        if (iss::witness_record::Enabled()) iss::witness_record::Record(infos, fetch_shader);
 
         if (EmulatorSettings.IsShaderCollect()) {
             std::scoped_lock lock{module_related_pipelines_mutex};
@@ -3817,6 +3941,12 @@ PipelineCache::Result PipelineCache::GetProgram(iss::g4::CpOwner owner, HwStage 
     vk::ShaderModule module{};
 
     const auto it = std::ranges::find(program->modules, spec, &Program::Module::spec);
+    if (it == program->modules.end() && owner == iss::g4::CpOwner::Graphics) {
+        // An index no stored metadata has, so the saved permutation never overwrites another
+        // one and is kept at the next preload (vk_pipeline_serialization.cpp, 2026-12-05).
+        perm_idx = FreePermutationIndex(params.hash, perm_idx);
+        perm_hash = HashCombine(params.hash, perm_idx);
+    }
     if (it == program->modules.end()) {
         auto new_info = Shader::Info(hw_stage, sw_stage, params);
         auto compile_runtime_info = runtime_info;
@@ -3827,12 +3957,14 @@ PipelineCache::Result PipelineCache::GetProgram(iss::g4::CpOwner owner, HwStage 
         module = CompileModule(new_info, compile_runtime_info, params.code, perm_idx, binding,
                                owner);
 
-        if (owner == iss::g4::CpOwner::Graphics)
+        if (owner == iss::g4::CpOwner::Graphics) {
             RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
+            MarkPlayedPermutation(perm_hash); // after its metadata and SPIR-V (one write queue)
+        }
         if (owner == iss::g4::CpOwner::Graphics) {
             // The scout reads graphics permutations under the same lock.
             std::unique_lock lock{program_cache_mutex};
-            program->AddPermut(module, std::move(spec));
+            program->InsertPermut(module, std::move(spec), perm_idx);
         } else {
             program->AddPermut(module, std::move(spec));
         }

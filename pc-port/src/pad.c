@@ -183,6 +183,21 @@ static void fill_snapshot(PadSnapshot *s){
     if(s->touchpads>0){s->fingers=SDL_GetNumGamepadTouchpadFingers(sdl_pad,0);
         for(int i=0;i<2&&i<s->fingers;++i){float pressure=0;
             if(!SDL_GetGamepadTouchpadFinger(sdl_pad,0,i,&s->finger[i].down,&s->finger[i].x,&s->finger[i].y,&pressure))s->finger[i].down=false;}}
+    // ISS_PAD_TWO_TRACKPADS=1 (default 0; ported from HayatoG/iss_pc PR #723, Steam Controller 2026 /
+    // Steam Deck, our issue #49): with two touchpads, the left and right trackpads are the left and
+    // right halves of the PS4 touchpad (first finger of each), and misc2 (the right one's click on
+    // Valve pads) clicks the touchpad as the left one's does.
+    static int two_trackpads=-1;
+    if(two_trackpads<0){const char *v=getenv("ISS_PAD_TWO_TRACKPADS");two_trackpads=v&&v[0]=='1';}
+    if(two_trackpads&&s->touchpads>1){
+        static SDL_Gamepad *told;
+        if(told!=sdl_pad){told=sdl_pad;fprintf(stderr,"PAD %s: its 2 trackpads are the halves of the PS4 touchpad (ISS_PAD_TWO_TRACKPADS)\n",SDL_GetGamepadName(sdl_pad));}
+        s->fingers=2;
+        for(int side=0;side<2;++side){float pressure=0,x=0,y=0;bool down=false;
+            if(!SDL_GetGamepadTouchpadFinger(sdl_pad,side,0,&down,&x,&y,&pressure))down=false;
+            s->finger[side].down=down;s->finger[side].x=(x<0?0:x>1?1:x)*0.5f+(side?0.5f:0.f);s->finger[side].y=y;}
+        if(SDL_GetGamepadButton(sdl_pad,SDL_GAMEPAD_BUTTON_MISC2))s->buttons|=UINT64_C(1)<<SDL_GAMEPAD_BUTTON_TOUCHPAD;
+    }
     SDL_GetGamepadSensorData(sdl_pad,SDL_SENSOR_GYRO,s->gyro,3);SDL_GetGamepadSensorData(sdl_pad,SDL_SENSOR_ACCEL,s->accel,3);
 }
 // The DualSense speaker (src/audio.c routes the PS4 pad speaker to the controller's sound device): the
@@ -313,7 +328,53 @@ static int read_sdl(PadData *out,int contacts[2],uint16_t xy[2][2]){
         for(int i=0;i<4;++i)quaternion[i]/=norm;}
     memcpy(out->orientation,quaternion,sizeof(quaternion));return 1;
 }
-static int key(int code){return (GetAsyncKeyState(code)&0x8000)!=0;}
+// ISS_PAD_KEYS_THREAD (default on, =0: read inline as before; 2026-12-05): the keyboard, the
+// foreground window, the cursor and the last-input time are read by their own thread
+// ("ISS:KeysIO", every 2 ms) and pad_read uses its snapshot. Read inline, these user32 calls ran on
+// the game's main thread at every pad read, and now and then Windows held one for 14-27 ms
+// (GetAsyncKeyState in win32u, run gs1: the worst frame of the run, 52 ms, spent 27 ms there).
+// The thread polls only the keys pad_read has asked for (marked on first use), and every 50 ms
+// whether any key or mouse button is down (the cursor-hiding logic below) with the cursor and
+// GetLastInputInfo. A key state is at most ~2 ms old.
+typedef struct{HWND foreground;int focused,swap,have_cursor,any_down;POINT cursor;DWORD last_input;LONG down[8];}KeySnap;
+static int keys_thread_mode;
+static volatile LONG keys_wanted[8];
+static KeySnap key_snap;
+static SRWLOCK key_lock=SRWLOCK_INIT;
+static int any_key_down_now(void){
+    for(int code=1;code<255;++code)if(code!=VK_PACKET&&(GetAsyncKeyState(code)&0x8000))return 1;
+    return 0;
+}
+static DWORD WINAPI keys_main(void *unused){
+    (void)unused;
+    typedef HRESULT (WINAPI *Describe)(HANDLE,PCWSTR);
+    const Describe describe=(Describe)(void(*)(void))GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"SetThreadDescription");
+    if(describe)describe(GetCurrentThread(),L"ISS:KeysIO");
+    SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
+    HANDLE timer=CreateWaitableTimerExW(NULL,NULL,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
+    const DWORD pid=GetCurrentProcessId();ULONGLONG last_full=0;KeySnap s;memset(&s,0,sizeof(s));
+    for(;;){
+        DWORD owner=0;s.foreground=GetForegroundWindow();GetWindowThreadProcessId(s.foreground,&owner);s.focused=owner==pid;
+        memset(s.down,0,sizeof(s.down));
+        if(s.focused)for(int w=0;w<8;++w){const LONG want=keys_wanted[w];
+            for(int b=0;b<32;++b)if((want>>b)&1){const int code=w*32+b;if(GetAsyncKeyState(code)&0x8000)s.down[w]|=(LONG)(1u<<b);}}
+        const ULONGLONG now=GetTickCount64();
+        if(now-last_full>=50){last_full=now;s.any_down=any_key_down_now();s.have_cursor=GetCursorPos(&s.cursor)!=0;
+            LASTINPUTINFO info={sizeof(info),0};if(GetLastInputInfo(&info))s.last_input=info.dwTime;s.swap=GetSystemMetrics(SM_SWAPBUTTON);}
+        AcquireSRWLockExclusive(&key_lock);key_snap=s;ReleaseSRWLockExclusive(&key_lock);
+        if(timer){LARGE_INTEGER due;due.QuadPart=-20000;SetWaitableTimer(timer,&due,0,NULL,NULL,FALSE);WaitForSingleObject(timer,INFINITE);}
+        else Sleep(2);
+    }
+}
+static KeySnap keys_now(void){KeySnap s;AcquireSRWLockShared(&key_lock);s=key_snap;ReleaseSRWLockShared(&key_lock);return s;}
+static int key(int code){
+    if(!keys_thread_mode)return (GetAsyncKeyState(code)&0x8000)!=0;
+    if(code<=0||code>255)return 0;
+    const LONG bit=(LONG)(1u<<(code&31));
+    if(!(keys_wanted[code>>5]&bit))InterlockedOr(&keys_wanted[code>>5],bit);
+    AcquireSRWLockShared(&key_lock);const int down=(key_snap.down[code>>5]&bit)!=0;ReleaseSRWLockShared(&key_lock);
+    return down;
+}
 // A minimal desktop PhonePad, in the focused game window. F6: the mouse is the touchpad (left
 // button: a finger at the cursor, right button: touchpad click). F7: spray can (the graffiti
 // missions): the controller is held on its side like a can, R2 on top and the light bar to the
@@ -374,16 +435,17 @@ int pad_cursor_wakes(int dx,int dy,int pressed,unsigned long long still_ms){
     return still_ms>500&&(pressed||dx*dx+dy*dy>=36);
 }
 static int keyboard_or_mouse_pressed(void){
-    for(int code=1;code<255;++code)if(code!=VK_PACKET&&key(code))return 1;
-    return 0;
+    if(keys_thread_mode)return keys_now().any_down;
+    return any_key_down_now();
 }
 static int played_with_pad(int connected,int active){
     static int keyboard_mouse,rest_set;static DWORD last_input;static ULONGLONG pad_active;static POINT rest;
     const ULONGLONG now=GetTickCount64();
-    POINT cursor;const int have_cursor=GetCursorPos(&cursor)!=0;
+    POINT cursor;int have_cursor;LASTINPUTINFO info={sizeof(info),0};int have_info;
+    if(keys_thread_mode){const KeySnap s=keys_now();cursor=s.cursor;have_cursor=s.have_cursor;info.dwTime=s.last_input;have_info=s.last_input!=0;}
+    else{have_cursor=GetCursorPos(&cursor)!=0;have_info=GetLastInputInfo(&info)!=0;}
     if(active){pad_active=now;keyboard_mouse=0;if(have_cursor){rest=cursor;rest_set=1;}}
-    LASTINPUTINFO info={sizeof(info),0};
-    if(GetLastInputInfo(&info)&&info.dwTime!=last_input){
+    if(have_info&&info.dwTime!=last_input){
         if(last_input&&!keyboard_mouse){
             if(have_cursor&&!rest_set){rest=cursor;rest_set=1;}
             const int dx=have_cursor?cursor.x-rest.x:0,dy=have_cursor?cursor.y-rest.y:0;
@@ -416,6 +478,25 @@ static void set_mouse_mode(int mode,HWND window){
     show_mode(window);
 }
 static uint8_t axis(int16_t v){return (uint8_t)(((int)v+32768)>>8);}
+// ISS_PAD_DEADZONE=<percent> (launcher "Stick dead zone"; 0-50, default 0 = off: only the game's own
+// small one): a radial dead zone on both sticks of a controller, for worn sticks that drift (issues
+// #17, #31: Delsin walks on his own). A push inside it reads as centred; past it the travel is
+// rescaled, so the edge still reaches full. Keyboard keys are applied after it and are unaffected.
+static void dead_zone(uint8_t *x,uint8_t *y,float zone){
+    float fx=(float)((int)*x-128)/127.f,fy=(float)((int)*y-128)/127.f;
+    const float m=sqrtf(fx*fx+fy*fy);
+    if(m<=zone){*x=*y=128;return;}
+    const float s=((m>1?1:m)-zone)/(1-zone)/m;fx*=s;fy*=s;
+    const long nx=lroundf(128+fx*127),ny=lroundf(128+fy*127);
+    *x=(uint8_t)(nx<0?0:nx>255?255:nx);*y=(uint8_t)(ny<0?0:ny>255?255:ny);
+}
+static void stick_dead_zones(PadData *out){
+    static float zone=-1;
+    if(zone<0){const char *s=getenv("ISS_PAD_DEADZONE");const double p=s&&*s?atof(s):0;
+        zone=p>0&&p<=50?(float)(p/100):0;if(zone>0)fprintf(stderr,"PAD dead zone %.0f%%\n",zone*100);}
+    if(zone<=0)return;
+    dead_zone(&out->lx,&out->ly,zone);dead_zone(&out->rx,&out->ry,zone);
+}
 static int32_t error(unsigned n){return (int32_t)(UINT32_C(0x80920000)|n);}
 static int32_t GUEST_ABI pad_init(void){
     if(!initialized){pad_thread_mode=option_on("ISS_PAD_THREAD");
@@ -423,7 +504,10 @@ static int32_t GUEST_ABI pad_init(void){
             HANDLE thread=pad_init_done&&pad_wake?CreateThread(NULL,0,pad_io_main,NULL,0,NULL):NULL;
             if(thread){WaitForSingleObject(pad_init_done,10000);CloseHandle(thread);}else pad_thread_mode=0;}
         if(!pad_thread_mode)pad_sdl_init();
-        fprintf(stderr,"PAD io %s\n",pad_thread_mode?"thread (ISS:PadIO, 2 ms)":"inline");}
+        fprintf(stderr,"PAD io %s\n",pad_thread_mode?"thread (ISS:PadIO, 2 ms)":"inline");
+        keys_thread_mode=option_on("ISS_PAD_KEYS_THREAD");
+        if(keys_thread_mode){HANDLE kt=CreateThread(NULL,0,keys_main,NULL,0,NULL);if(kt)CloseHandle(kt);else keys_thread_mode=0;}
+        fprintf(stderr,"PAD keys %s\n",keys_thread_mode?"thread (ISS:KeysIO, 2 ms)":"inline");}
     if(!initialized)load_controls();
     initialized=1;return 0;
 }
@@ -451,12 +535,16 @@ static int32_t GUEST_ABI pad_read(int handle,PadData *out){
         for(int i=0;i<SRC_COUNT;++i)pressed[i]=i==SRC_LT?lt>30:i==SRC_RT?rt>30:xb[i]&&(g->wButtons&xb[i]);
         apply_map(pad_map,pressed,lt,rt,0,out,contacts,xy);
     }
+    if(sdl||xinput)stick_dead_zones(out);
     // The controller's own activity (the keyboard is read below): a button, a trigger, a stick off
     // its centre or a finger on a touchpad.
     const int active=out->buttons||out->l2>30||out->r2>30||(sdl&&pad_touching)||abs(out->lx-128)>24||abs(out->ly-128)>24||
         abs(out->rx-128)>24||abs(out->ry-128)>24;
-    DWORD foreground=0;GetWindowThreadProcessId(GetForegroundWindow(),&foreground);
-    const int focused=foreground==GetCurrentProcessId();
+    KeySnap keys;int focused;
+    if(keys_thread_mode){keys=keys_now();focused=keys.focused;}
+    else{memset(&keys,0,sizeof(keys));keys.foreground=GetForegroundWindow();DWORD foreground=0;
+        GetWindowThreadProcessId(keys.foreground,&foreground);focused=foreground==GetCurrentProcessId();
+        keys.swap=GetSystemMetrics(SM_SWAPBUTTON);}
     int mouse_left=0,mouse_right=0;float mouse_dx=0,mouse_dy=0;
     if(focused){
         if(key('A'))out->lx=0;if(key('D'))out->lx=255;if(key('W'))out->ly=0;if(key('S'))out->ly=255;
@@ -472,7 +560,7 @@ static int32_t GUEST_ABI pad_read(int handle,PadData *out){
         if(centre_touch){contacts[0]=1;xy[0][0]=960;xy[0][1]=471;}
         if(left||right||centre_touch)out->buttons|=0x100000;
         for(int i=0;i<4;++i){int down=key(touch_keys[K_SWIPE_UP+i]);if(down&&!swipe_keys[i]){swipe_direction=i;swipe_started=out->timestamp;was_touch[0]=0;}swipe_keys[i]=down;}
-        HWND window=GetForegroundWindow();
+        HWND window=keys.foreground;
         if(window!=pad_panel_window())game_window=window;else window=game_window;
         hook_game_window(window);
         const int f6=key(touch_keys[K_MOUSE]),f7=key(touch_keys[K_SPRAY]),f5=key(touch_keys[K_PANEL]);
@@ -480,7 +568,7 @@ static int32_t GUEST_ABI pad_read(int handle,PadData *out){
         if(f7&&!mode_keys[1])set_mouse_mode(mouse_mode==2?0:2,window);
         if(f5&&!mode_keys[2])pad_panel_toggle(window);
         mode_keys[0]=f6;mode_keys[1]=f7;mode_keys[2]=f5;
-        const int swap=GetSystemMetrics(SM_SWAPBUTTON);
+        const int swap=keys.swap;
         mouse_left=key(swap?VK_RBUTTON:VK_LBUTTON);mouse_right=key(swap?VK_LBUTTON:VK_RBUTTON);
         RECT client;POINT cursor;
         if(mouse_mode&&window&&GetClientRect(window,&client)&&client.right>0&&client.bottom>0&&GetCursorPos(&cursor)){
@@ -577,20 +665,54 @@ static int32_t GUEST_ABI pad_read(int handle,PadData *out){
     // run measures the city while moving (streaming, changing shadow cascades) repeatably.
     static int script=-1;static double script_delay;
     if(script<0){const char *s=getenv("ISS_PAD_SCRIPT"),*d=getenv("ISS_PAD_SCRIPT_DELAY");
-        script=!s?0:!strcmp(s,"run")?1:!strcmp(s,"pause")?2:!strcmp(s,"pausecycle")?3:!strcmp(s,"turn")?4:0;script_delay=d?atof(d):55.0;
-        if(script)fprintf(stderr,"PAD_SCRIPT %s delay=%.0fs\n",script==1?"run":script==2?"pause":script==3?"pausecycle":"turn",script_delay);}
+        script=!s?0:!strcmp(s,"run")?1:!strcmp(s,"pause")?2:!strcmp(s,"pausecycle")?3:!strcmp(s,"turn")?4:!strcmp(s,"run2")?5:!strcmp(s,"fly")?6:0;script_delay=d?atof(d):55.0;
+        if(script)fprintf(stderr,"PAD_SCRIPT %s delay=%.0fs\n",script==1?"run":script==2?"pause":script==3?"pausecycle":script==4?"turn":script==5?"run2":"fly",script_delay);}
+    // ISS_PAD_SCRIPT_AFTER_GAMEPLAY=s (test runs, 2026-11-26): the script starts s seconds after the
+    // game came into play (gpu_gameplay_ms) instead of ISS_PAD_SCRIPT_DELAY seconds of process time,
+    // so every run starts moving at the same point however long the loading took.
+    static int after_gameplay_set=-1;static double after_gameplay;
+    if(after_gameplay_set<0){const char *a=getenv("ISS_PAD_SCRIPT_AFTER_GAMEPLAY");after_gameplay_set=a&&*a;after_gameplay=a?atof(a):0;}
+    double script_clock=(double)out->timestamp/1e6;
+    if(after_gameplay_set){const uint64_t g=gpu_gameplay_ms();script_clock=g?(double)g/1000.0-after_gameplay+script_delay:-1e9;}
     // ISS_PAD_SCRIPT=turn (A/B of what is drawn): after the delay the character stays where it is
     // and the camera turns right slowly, so two runs see the same views at the same seconds.
-    if(script==4){double t=(double)out->timestamp/1e6-script_delay;if(t>=0)out->rx=168;}
-    if(script==1){double t=(double)out->timestamp/1e6-script_delay;
+    if(script==4){double t=script_clock-script_delay;if(t>=0)out->rx=168;}
+    if(script==1){double t=script_clock-script_delay;
         if(t>=0){out->ly=0;if(fmod(t,12.0)<2.0)out->rx=200;if(fmod(t,3.0)<0.3)out->buttons|=0x4000;}}
+    // ISS_PAD_SCRIPT=run2 (2026-12-05, the user's route): the first 12 s straight ahead, then
+    // every 7 s a 1 s camera turn in the pattern right, right, left (a zigzag that drifts right,
+    // so a wall or dead end never holds the robot for more than a few seconds and it keeps
+    // reaching new blocks). All along: jump every 1.5 s (Delsin climbs what he jumps into),
+    // CIRCLE (smoke dash) every 4 s and an R1 shot every 7 s, so powers, particles and fast
+    // streaming are in the measurement. "run" stays as it was so older A/B numbers remain
+    // comparable.
+    if(script==5){double t=script_clock-script_delay;
+        if(t>=0){out->ly=0;
+            if(t>=12){double c=t-12;int leg=(int)(c/7.0)%3;
+                if(fmod(c,7.0)<1.0)out->rx=leg==2?26:230;}
+            if(fmod(t,1.5)<0.25)out->buttons|=0x4000;
+            if(fmod(t+1.0,4.0)<0.3)out->buttons|=0x2000;
+            if(fmod(t+0.6,7.0)<0.25)out->buttons|=0x0800;}}
+    // ISS_PAD_SCRIPT=fly (2026-12-05, the user's ask: "only flying, walking straight and pressing
+    // the buttons"): straight ahead the whole time, no zigzag; jump every 2 s and keep CROSS held
+    // in the air (glide/hover with the powers that have it), CIRCLE held 0.6 s every 3 s (dash),
+    // R1 every 5 s, SQUARE every 6 s, L1 every 11 s. Only a 0.5 s camera nudge every 25 s, so a
+    // wall cannot hold it for a whole run.
+    if(script==6){double t=script_clock-script_delay;
+        if(t>=0){out->ly=0;
+            const double j=fmod(t,2.0);if(j<0.25||(j>=0.45&&j<1.3))out->buttons|=0x4000;
+            if(fmod(t+1.0,3.0)<0.6)out->buttons|=0x2000;
+            if(fmod(t+0.3,5.0)<0.25)out->buttons|=0x0800;
+            if(fmod(t+2.5,6.0)<0.2)out->buttons|=0x8000;
+            if(fmod(t+4.0,11.0)<0.25)out->buttons|=0x0400;
+            if(t>=25&&fmod(t,25.0)<0.5)out->rx=210;}}
     // ISS_PAD_SCRIPT=pause: after the delay OPTIONS is pressed once (0.3 s) and the game stays in
     // its pause menu (where the GPU hung for the user).
-    if(script==2){double t=(double)out->timestamp/1e6-script_delay;
+    if(script==2){double t=script_clock-script_delay;
         if(t>=0&&t<0.3)out->buttons|=0x0008;}
     // ISS_PAD_SCRIPT=pausecycle: OPTIONS at the delay (pause), CIRCLE 20 s later (back to the game;
     // OPTIONS does not close the menu) and OPTIONS 40 s later (pause again, it stays).
-    if(script==3){double t=(double)out->timestamp/1e6-script_delay;
+    if(script==3){double t=script_clock-script_delay;
         if((t>=0&&t<0.3)||(t>=40&&t<40.3))out->buttons|=0x0008;
         if(t>=20&&t<20.3)out->buttons|=0x2000;}
     // ISS_PAD_SEQ (menu tests): "t:button[:seconds],..." with t in seconds of process time and the

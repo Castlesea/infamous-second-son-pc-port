@@ -24,11 +24,57 @@ struct Globals {
     VideoCore::BufferCache* buffer_cache{};
     PipelineCache* pipeline_cache{}; ///< speculative compute translations (ISS_SPEC_COMPUTE)
     const VideoCore::TextureCache* texture_cache{}; ///< NativeMaterial::HandlesAlive
+    Core::MemoryManager* memory{}; ///< ISS_NATIVE_BUFFER_CLAMP: the guest mappings (ClampRangeSize)
     std::atomic<const VideoCore::Buffer*> unified{};
     std::atomic<VAddr> unified_base{};
     std::atomic<bool> ready{};
 };
 static Globals g;
+
+// Arena prefault (ported from HayatoG/iss_pc; their native passes queue a miss, and since 98f295b3
+// native compute too). ISS_NATIVE_ARENA_PREFAULT=1 (default 0): a draw a pool thread could not
+// record because its buffer is not in a published arena asks the command processor to make the
+// range resident (NativePassExecute drains the queue); without it data only ever streamed by the
+// CPU stays out of the arena and its draws keep missing. ISS_NATIVE_COMPUTE_PREFAULT=1 (default 0)
+// does the same for native compute dispatches (theirs: an intermittent ~20 FPS loss in heavy scenes).
+struct ArenaMisses {
+    std::mutex mutex;
+    std::vector<std::pair<VAddr, u32>> ranges;
+    std::unordered_set<VAddr> queued; ///< 64 KB granules already queued
+    std::atomic<bool> pending{};
+};
+static ArenaMisses& Misses() {
+    static ArenaMisses m;
+    return m;
+}
+static bool PassPrefaultOn() {
+    static const bool on = [] {
+        const char* p = std::getenv("ISS_NATIVE_ARENA_PREFAULT");
+        const bool value = p && p[0] == '1';
+        if (value) std::fprintf(stderr, "NATIVE_ARENA_PREFAULT on (native passes)\n");
+        return value;
+    }();
+    return on;
+}
+static bool ComputePrefaultOn() {
+    static const bool on = [] {
+        const char* p = std::getenv("ISS_NATIVE_COMPUTE_PREFAULT");
+        const bool value = p && p[0] == '1';
+        if (value) std::fprintf(stderr, "NATIVE_ARENA_PREFAULT on (native compute)\n");
+        return value;
+    }();
+    return on;
+}
+// From a pool thread: ranges over 16 MB are left to the command processor's own path.
+static void QueueArenaMiss(VAddr address, u64 size) {
+    if (size > (16u << 20)) return;
+    auto& m = Misses();
+    std::scoped_lock lock{m.mutex};
+    if (m.ranges.size() < 8192 && m.queued.insert(address >> 16).second) {
+        m.ranges.emplace_back(address, u32(size));
+        m.pending.store(true, std::memory_order_release);
+    }
+}
 
 // Keys the command processor gave up learning.
 struct Unlearnable {
@@ -105,6 +151,38 @@ static const std::array<u32, 0x400 + 0x80>& StateKeep(const AmdGpu::Regs& regs) 
     }();
     return keep;
 }
+// Canonical keys (2026-12-05; ISS_NATIVE_PASSES_CANON_KEYS=0 turns them off): the key words say what the draw is, not where its
+// shaders sit. The engine keeps several copies of one shader binary (same hash) at different
+// addresses, and leaves stale values in the PS input slots it does not use: in the city one
+// pipeline had 6 238 keys (12 409 keys for 954 pipelines in 60 s, lk2), each learned again (the
+// learn bursts, 3-6k draws a frame left to the command processor). With it, the shader address
+// words (SPI_SHADER_PGM_LO/HI of the PS and VS) hold the shader's own hash (its OrbShdr binary
+// info, as the pipeline cache identifies it), and SPI_PS_INPUT_CNTL_n past SPI_PS_IN_CONTROL's
+// NUM_INTERP (not read, vk_pipeline_cache) are zero. Both the engine threads and the command
+// processor build their keys here, so they stay equal.
+static bool CanonKeys() {
+    static const bool enabled = [] {
+        const char* p = std::getenv("ISS_NATIVE_PASSES_CANON_KEYS");
+        const bool on = !(p && p[0] == '0'); // on by default (A/B ab-canon: +5% FPS, same images)
+        std::fprintf(stderr, "NATIVE_PASSES canonical keys %s\n", on ? "on" : "off");
+        return on;
+    }();
+    return enabled;
+}
+/// The shader hash of the binary at address (0: not found the quick way, as the first words of a
+/// PS4 shader with its binary info after the code; the address then stays in the key).
+static u64 ShaderBinaryHashAt(u64 address) {
+    if (address == 0) return 0;
+    __try {
+        const auto* code = reinterpret_cast<const u32*>(address);
+        if (code[0] != 0xBEEB03FFu || code[1] > 0x100000) return 0;
+        const auto* info = reinterpret_cast<const AmdGpu::BinaryInfo*>(code + (code[1] + 1) * 2);
+        if (!info->Valid()) return 0;
+        return info->shader_hash;
+    } __except (1) {
+        return 0;
+    }
+}
 static void StateWords(const AmdGpu::Regs& regs, std::array<u32, 0x400 + 0x80 + 1>& words) {
     constexpr u32 CtxFirst = 0xA000, CtxCount = 0x400, ShFirst = 0x2C00, ShCount = 0x80;
     const auto& keep = StateKeep(regs);
@@ -113,6 +191,17 @@ static void StateWords(const AmdGpu::Regs& regs, std::array<u32, 0x400 + 0x80 + 
     for (u32 w = 0; w < CtxCount; ++w) words[w] = ctx[w] & keep[w];
     for (u32 w = 0; w < ShCount; ++w) words[CtxCount + w] = sh[w] & keep[CtxCount + w];
     words[CtxCount + ShCount] = u32(regs.primitive_type);
+    if (CanonKeys()) {
+        for (const u32 lo : {0x2C08u, 0x2C48u}) { // PS, VS: SPI_SHADER_PGM_LO, then _HI
+            const u64 address = (u64(sh[lo - ShFirst + 1]) << 40) | (u64(sh[lo - ShFirst]) << 8);
+            if (const u64 hash = ShaderBinaryHashAt(address)) {
+                words[CtxCount + lo - ShFirst] = u32(hash) & keep[CtxCount + lo - ShFirst];
+                words[CtxCount + lo - ShFirst + 1] = u32(hash >> 32) & keep[CtxCount + lo - ShFirst + 1];
+            }
+        }
+        const u32 num_interp = ctx[0x1B6] & 0x3F; // SPI_PS_IN_CONTROL.NUM_INTERP
+        for (u32 n = num_interp; n < 32; ++n) words[0x191 + n] = 0; // SPI_PS_INPUT_CNTL_n
+    }
 }
 // Mask bit of state word w (its tracked index: context 0..0x3FF, shader 0x400.., the primitive
 // type at VGT_PRIMITIVE_TYPE 0xC242).
@@ -268,11 +357,26 @@ struct Rec {
     u32 bb_draws{};
     /// The depth/stencil attachment class of the first draw (DepthStencilClass, ~0u: none yet).
     u32 first_ds{~0u};
+    /// ISS_NATIVE_PASSES_SNAPSHOT: small buffers outside the imported heap and the published
+    /// arenas (the per view constants of heap A, 144-240 bytes) copied into the worker's ring when
+    /// recorded; the command processor compares each copy with the guest bytes before executing.
+    struct Snapshot {
+        VAddr address;
+        u32 size;
+        const u8* copy;
+    };
+    std::vector<Snapshot> snapshots;
     /// DrawClass bits of its draws.
     u32 classes{};
     /// ISS_NATIVE_PASSES_FLAT_CHECK: hash of the first draw's flattened user data (the descriptors
     /// and constants its shaders load through the user data pointers) as it was recorded.
     u64 first_flat{};
+    /// ISS_NATIVE_PASSES_CLEAN_MERGE: the guest ranges of arena_reads merged where their tracker
+    /// pages overlap or touch (computed when it closes, on the engine thread), so that the pages
+    /// of each merged range are exactly the pages of its reads. clean_merge_ok: false when a read
+    /// has no size (IsRegionCpuClean is false for it, whatever the merged range says).
+    std::vector<std::pair<VAddr, u64>> clean_ranges;
+    bool clean_merge_ok{};
 };
 
 // ISS_NATIVE_PASSES_FLAT_CHECK (diagnosis 1, 2 also rejects): the command processor walks the
@@ -439,6 +543,172 @@ static bool GuardFeedback() {
     }();
     return on;
 }
+
+// Fase 2 passo 2 (2026-12-05): command processor savings per executed segment, same decisions
+// and the same Vulkan commands. Each is off by default; its _CHECK=1 companion (diagnosis) runs
+// the old and the new way side by side, decides with the old one and counts the differences
+// (NATIVE_PASSES_CP_SAVINGS line of the report; it must stay at diff=0).
+//  ISS_NATIVE_PASSES_FAST_FORMATS=1: the attachment format check reads the format of the view
+//    BeginRendering just attached from its description (FindViewMemoized only returns a view whose
+//    ImageViewInfo, format included, equals the one asked for) instead of a second
+//    FindRenderTarget / FindDepthTarget per attachment (the depth one takes the texture cache
+//    lock when the target has stencil).
+//  ISS_NATIVE_PASSES_LEAN_SURVEY=1: the alias/feedback survey and guard look each image up once
+//    (the targets once, then each texture once) instead of once per texture and target pair;
+//    the same flags, guard decisions and survey counters.
+//  ISS_NATIVE_PASSES_CLEAN_MERGE=1: the CPU clean check of the arena reads runs once per merged
+//    page range (Rec::clean_ranges) instead of once per read. IsRegionCpuClean is a conjunction
+//    over tracker pages, and a merged range has exactly the pages of its reads, so it is clean if
+//    and only if every read is; when one is not, the old per read loop runs (sync and reject as
+//    before).
+static bool EnvOn(const char* name) {
+    const char* p = std::getenv(name);
+    return p && p[0] == '1';
+}
+// FAST_FORMATS and LEAN_SURVEY default on since 2026-12-05: check runs (chk) found 0 differences in
+// 4.7 M / 2.6 M segments; A/B xff1/xff2 vs xb1/xb2: 9 vs 20 frames over 33 ms, none over 50 ms.
+// =0 turns each off.
+static bool EnvOnByDefault(const char* name) {
+    const char* p = std::getenv(name);
+    return !p || p[0] != '0';
+}
+static bool FastFormats() {
+    static const bool on = EnvOnByDefault("ISS_NATIVE_PASSES_FAST_FORMATS") && !EnvOn("ISS_NATIVE_PASSES_FAST_FORMATS_CHECK");
+    return on;
+}
+static bool FastFormatsCheck() {
+    static const bool on = EnvOn("ISS_NATIVE_PASSES_FAST_FORMATS_CHECK");
+    return on;
+}
+static bool LeanSurvey() {
+    static const bool on = EnvOnByDefault("ISS_NATIVE_PASSES_LEAN_SURVEY") && !EnvOn("ISS_NATIVE_PASSES_LEAN_SURVEY_CHECK");
+    return on;
+}
+static bool LeanSurveyCheck() {
+    static const bool on = EnvOn("ISS_NATIVE_PASSES_LEAN_SURVEY_CHECK");
+    return on;
+}
+static bool CleanMerge() {
+    static const bool on = EnvOn("ISS_NATIVE_PASSES_CLEAN_MERGE");
+    return on;
+}
+static bool CleanMergeCheck() {
+    static const bool on = EnvOn("ISS_NATIVE_PASSES_CLEAN_MERGE_CHECK");
+    return on;
+}
+// ISS_NATIVE_PASSES_LIVE_TARGETS=1 (a decision change, unlike the three above): the survey and
+// the feedback guard compare the textures with the attachments the segment really has: the color
+// slots below bit_width(mrt_mask) of its first pipeline (PrepareRenderState sets those, and
+// BeginRendering attaches only those) and the depth target. Rasterizer::cb_descs keeps the slots
+// above that from whatever draw last used them (nothing resets them), and the survey walked all
+// eight: a segment sampling a texture a previous pass drew into (a G-buffer target, read by a
+// pass with fewer targets) counted as "same image" and was left to the command processor
+// (NATIVE_PASSES_ALIAS feedback_left). The guard itself is unchanged for the real attachments.
+// The survey counts the segments flagged only through such stale slots (stale_only in the
+// NATIVE_PASSES_CP_SAVINGS line) whenever the lean survey runs (LEAN_SURVEY, its check, or this).
+// With ISS_NATIVE_PASSES_LEAN_SURVEY_CHECK=1 the old survey decides and this has no effect.
+static bool LiveTargets() {
+    static const bool on = EnvOn("ISS_NATIVE_PASSES_LIVE_TARGETS");
+    return on;
+}
+// Command processor only: uses of each saving and the differences their checks found.
+struct CpSavings {
+    u64 formats_fast{}, formats_checked{}, formats_diff{};
+    u64 survey_lean{}, survey_checked{}, survey_diff{}, survey_stale_only{}, survey_live{};
+    u64 merge_fast{}, merge_fallback{}, merge_checked{}, merge_diff{}, merge_reads{}, merge_ranges{};
+    // merge_diff split: merged clean but a read dirty (would skip a needed sync), and that same
+    // answer again after the per read loop (the pages did not change between the two checks).
+    u64 merge_unsafe{}, merge_unsafe_stable{};
+    // iss A2 ISS_NATIVE_PASSES_LAYER_REUSE: uses, checks and differences of keys and formats.
+    u64 layer_keys_reuse{}, layer_keys_checked{}, layer_keys_diff{};
+    u64 layer_formats_reuse{}, layer_formats_checked{}, layer_formats_diff{};
+    // Always counted: segments that reached the target setup, those whose targets were the
+    // previous one's but for the layer or mip of a view (cand), the very same targets (same), the
+    // frames with a candidate and the most candidates in one frame.
+    u64 layer_seen{}, layer_cand{}, layer_same{}, layer_frames{}, layer_max_frame{};
+};
+static CpSavings g_cp_savings;
+
+// iss BEGIN A2 (2026-12-05) ISS_NATIVE_PASSES_LAYER_REUSE=1 (default off). The streaming frames
+// (the "17 MB" frames, docs/engasgos-fase3-20261205.md) execute ~900 more segments than others:
+// the hypothesis is consecutive passes into one render target array that differ only in the
+// layer (or mip) they draw into. Their checks repeat the previous segment's work: StateKeep leaves
+// CB_COLORn_VIEW and DB_DEPTH_VIEW out of the state words, so the words, and every key check made
+// from them, are the same for each layer. Reused, with the same decisions:
+//  keys: the first key and the inherited words checks, when the state words, the segment's keys
+//    (with their masks) and the learned keys (g_learned_generation) are those of the last segment
+//    whose key checks passed (decided by content alone: any such segment, layer run or not);
+//  formats: the attachment format check, when the targets are those of the last segment whose
+//    formats matched (but for the subresource range of their views: base layer or mip, and the
+//    layer count the view derives from it), with the same first template and attachments.
+// Not reused (per layer, so the Vulkan commands stay the same): PrepareRenderState, the meta clear
+// checks, TexturesValid, the alias/feedback survey and guard (Runtime::SetBackingSamples swaps an
+// image's Vulkan image without a cache generation change, so no cheap key proves it unchanged),
+// BeginRendering (the layer's own view, its barriers and clears), the texture and buffer barriers
+// and the secondary.
+// ISS_NATIVE_PASSES_LAYER_REUSE_CHECK=1 (diagnosis): both ways, the old way decides, differences
+// counted (NATIVE_PASSES_CP_SAVINGS layer[...]: must stay at diff=0/0).
+// Always, the switch off too: NATIVE_PASSES_LAYER_RUNS counts the candidates (the hypothesis).
+static bool LayerReuse() {
+    static const bool on = EnvOn("ISS_NATIVE_PASSES_LAYER_REUSE");
+    return on;
+}
+static bool LayerReuseCheck() {
+    static const bool on = EnvOn("ISS_NATIVE_PASSES_LAYER_REUSE_CHECK");
+    return on;
+}
+// Grows whenever NativePassLearn changes the learned keys (command processor only).
+static u64 g_learned_generation = 0;
+// The render targets a segment attaches, as PrepareRenderState left them.
+struct LayerTargets {
+    std::array<VideoCore::ImageId, AmdGpu::NUM_COLOR_BUFFERS> cb_id{};
+    std::array<VideoCore::ImageViewInfo, AmdGpu::NUM_COLOR_BUFFERS> cb_view{};
+    VideoCore::ImageId db_id{};
+    VideoCore::ImageViewInfo db_view{};
+    const void* pipeline{};
+    u32 live_colors{};
+};
+// 0: other targets, 1: the very same, 2: the same but the subresource range of a view (its base
+// layer or mip; ImageViewInfo derives the layer count from the base, so it may change too).
+static u32 CompareLayerTargets(const LayerTargets& a, const LayerTargets& b) {
+    if (a.pipeline != b.pipeline || a.live_colors != b.live_colors || a.db_id != b.db_id)
+        return 0;
+    for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb)
+        if (a.cb_id[cb] != b.cb_id[cb]) return 0;
+    bool range_differs = false;
+    const auto same_but_range = [&](const VideoCore::ImageViewInfo& x, const VideoCore::ImageViewInfo& y) {
+        if (x == y) return true;
+        auto z = x;
+        z.range = y.range;
+        if (!(z == y)) return false;
+        range_differs = true;
+        return true;
+    };
+    for (u32 cb = 0; cb < a.live_colors; ++cb)
+        if (a.cb_id[cb] && !same_but_range(a.cb_view[cb], b.cb_view[cb])) return 0;
+    if (a.db_id && !same_but_range(a.db_view, b.db_view)) return 0;
+    return range_differs ? 2u : 1u;
+}
+// Command processor only: what the last segment's checks were made with.
+struct LayerCache {
+    bool keys_valid{};
+    u64 keys_learned{};
+    u64 first_key{}; ///< before IndirectKey
+    StateWordArray state_words{};
+    std::vector<std::pair<u64, std::array<u32, np::MaskWords>>> keys;
+    bool formats_valid{};
+    LayerTargets formats_targets{};
+    u32 formats_template_colors{}; ///< the first template's formats (compared by value)
+    std::array<vk::Format, AmdGpu::NUM_COLOR_BUFFERS> formats_template_color_formats{};
+    vk::Format formats_template_depth{}, formats_template_stencil{};
+    u32 formats_colors{}, formats_views{};
+    bool formats_depth_view{}, formats_has_depth{}, formats_has_stencil{};
+    bool last_valid{};
+    LayerTargets last{};
+    u64 frame{~0ull}, frame_cand{};
+};
+static LayerCache g_layer;
+// iss END A2 ISS_NATIVE_PASSES_LAYER_REUSE (declarations)
 
 // Dynamic state groups: always read (viewports, scissors, line width, blend constants), and
 // read only when enabled (depth bounds, stencil reference and masks, polygon offset).
@@ -823,6 +1093,44 @@ static bool TemplateGate() {
     return enabled;
 }
 static std::atomic<u64> g_learn_gated{};
+// MissBuffer split (ISS_NATIVE_FRAMES columns): why the range was not in a published arena
+// (BufferCache::PublishedArenaFailure 0-5, 6 its start in the imported heap but not all of it),
+// and which buffer (resource, vertex, index, indirect arguments).
+static std::array<std::atomic<u64>, 7> g_buffer_why{};
+static std::array<std::atomic<u64>, 4> g_buffer_site{};
+// ISS_NATIVE_BUFFER_CLAMP (Phase 2 step 1, 2026-12-05; on by default, =0 turns it off. A/B
+// clk0/clk1: frames >33 ms 9.3 -> 1.7 a minute, worst 59-79 -> 32-56 ms, same images, pause menu
+// cycle ok): a resource buffer range is
+// clamped to the guest mapping it starts in before it is resolved, as the command processor does
+// for the same binding (Rasterizer::BindBuffers and NativeMaterialBind: ClampRangeSize, then
+// ObtainBuffer of the clamped size). Without it the recorder resolves the V#'s raw size.
+// Why (city, 20261205-estavel bm0/bm1): ~18 shaders bind a V# of 2 178 932 736 bytes that the
+// command processor clamps to 536 862 720 ("Clamped size" in stderr, 6042bbde among them); from
+// heap A (0x80000000, 512 MB) the raw range runs past 4 GB into the next arena page, which is
+// PublishedArenaFailure 3, "two arenas": 89% of the recorder's MissBuffer, 134 draws a frame in
+// the 9-12k draw frames, 208 in the >=12k ones (buf_two_arenas), each left to the generic path
+// and cutting its segment in two. Clamped, the range is the command processor's own, in one
+// arena page. The base address is inferred, not logged: ISS_NATIVE_BUFFER_MISS_LOG shows it.
+static bool BufferClamp() {
+    static const bool enabled = [] {
+        const char* p = std::getenv("ISS_NATIVE_BUFFER_CLAMP");
+        return !(p && p[0] == '0');
+    }();
+    return enabled;
+}
+// ISS_NATIVE_BUFFER_MISS_LOG=1 (diagnosis): NATIVE_BUFFER_MISS lines without ISS_TECHNIQUE_COST,
+// with the PublishedArenaFailure code, the clamped size and the stage (the first 100, then one
+// in 4096, so the steady misses of play show after the loading ones).
+static bool BufferMissLog() {
+    static const bool enabled = [] {
+        const char* p = std::getenv("ISS_NATIVE_BUFFER_MISS_LOG");
+        return p && p[0] == '1';
+    }();
+    return enabled;
+}
+// ISS_NATIVE_FRAMES columns buf_clamped (resource ranges the clamp shortened) and
+// buf_clamped_resolved (of those, the ones then found in the imported heap or a published arena).
+static std::atomic<u64> g_buffer_clamped{}, g_buffer_clamped_resolved{};
 // ISS_NATIVE_PASSES_GATE_DIAG=1: the ids gated most, with their posts (NATIVE_PASSES_GATED).
 static bool GateDiag() {
     static const bool on = [] {
@@ -911,6 +1219,7 @@ static bool Begin(np::Segment& s, Rec& r, const Template& t) {
 static void Reset(Rec& r) {
     // A secondary left recording (a segment given up at its first draw) is reset by Begin.
     if (r.begun) r.needs_reset = true;
+    r.snapshots.clear();
     r.begun = false;
     r.current = nullptr;
     r.bound_pipeline = vk::Pipeline{};
@@ -918,6 +1227,8 @@ static void Reset(Rec& r) {
     r.arena_reads.clear();
     r.arena_gen = 0;
     r.arena_gen_mixed = false;
+    r.clean_ranges.clear();
+    r.clean_merge_ok = false;
     r.images.clear();
     r.reads_unified = false;
     r.workers.clear();
@@ -927,11 +1238,27 @@ static void Reset(Rec& r) {
     r.classes = 0;
 }
 
+// ISS_NATIVE_PASSES_SNAPSHOT=1: see Rec::snapshots. Up to 4 KB a buffer. The G-buffer's draws that
+// read heap A constants (~80 a frame in the city, 2026-11-26) were left to the command processor.
+static bool SnapshotMode() {
+    static const bool enabled = [] {
+        const char* p = std::getenv("ISS_NATIVE_PASSES_SNAPSHOT");
+        return p && p[0] == '1';
+    }();
+    return enabled;
+}
+constexpr u64 SnapshotMaxBytes = 4096;
+static std::atomic<u64> g_snap_recorded{}, g_snap_checked{}, g_snap_changed{}, g_snap_gpu{};
+
 static np::DrawResult Record(np::Segment& s, void* regs_ptr, u64 key, const u32* written,
                              const np::DrawArgs& d) {
     auto& stats = engine_stats;
+    static thread_local u32 miss_reason = ~0u; // ISS_TECHNIQUE_COST: a finer reason than m
     const auto miss = [&](Miss m, np::DrawResult result = np::NoRecord) {
         stats.miss[m].fetch_add(1, std::memory_order_relaxed);
+        if (TechniqueCostEnabled() && result != np::NewSegment)
+            TechniqueReasonAdd(np::lane_technique, miss_reason != ~0u ? miss_reason : u32(m), 1);
+        miss_reason = ~0u;
         Shader::Info::num_ud_snapshots = 0;
         return result;
     };
@@ -1013,6 +1340,7 @@ static np::DrawResult Record(np::Segment& s, void* regs_ptr, u64 key, const u32*
     if (const u32 cls = DrawClass(regs);
         (r.classes |= cls, (AllowedClasses() & cls) == 0 || (cls == 4 && !BlendTargetAllowed(regs)))) {
         g_class_left[cls].fetch_add(1, std::memory_order_relaxed);
+        miss_reason = 11 + (cls == 4 ? 1 : 0); // 11 class left, 12 blended left
         return miss(MissState);
     }
     // ISS_NATIVE_PASSES_GUARD_DEPTH: every draw of a segment (empty ones too) in the depth/stencil
@@ -1074,7 +1402,10 @@ static np::DrawResult Record(np::Segment& s, void* regs_ptr, u64 key, const u32*
         // Read first: an arena created or migrated after it changes the generation.
         const u64 arena_gen = cache.ArenaBindingGeneration();
         const auto arena = cache.PeekPublishedArena(address, u32(size));
-        if (!arena) return false;
+        if (!arena) {
+            if (PassPrefaultOn()) QueueArenaMiss(address, size); // ISS_NATIVE_ARENA_PREFAULT
+            return false;
+        }
         handle = arena.arena->Handle();
         offset = arena.offset;
         for (const auto& a : r.arena_reads)
@@ -1083,6 +1414,41 @@ static np::DrawResult Record(np::Segment& s, void* regs_ptr, u64 key, const u32*
         else if (r.arena_gen != arena_gen) r.arena_gen_mixed = true;
         r.arena_reads.push_back({address, size, handle, offset, arena.arena});
         return true;
+    };
+    // ISS_TECHNIQUE_COST: which buffer a draw could not resolve (13 a resource, 14 a vertex
+    // buffer, 15 the index buffer, 29 indirect arguments), the first ones logged
+    // (NATIVE_BUFFER_MISS: neither in the imported heap nor in a published arena).
+    // raw_size: the V#'s own size when ISS_NATIVE_BUFFER_CLAMP shortened it (0: not clamped);
+    // stage: the shader that binds it (0: not a resource).
+    const auto buffer_miss = [&](u32 site, VAddr address, u64 size, u64 raw_size = 0, u64 stage = 0) {
+        u32 why;
+        {
+            const VAddr ub = cache.UnifiedBase(), ue = cache.UnifiedEnd();
+            why = address >= ub && address < ue ? 6u : cache.PublishedArenaFailure(address, u32(size));
+            g_buffer_why[why].fetch_add(1, std::memory_order_relaxed);
+            g_buffer_site[site == 13 ? 0 : site == 14 ? 1 : site == 15 ? 2 : 3].fetch_add(
+                1, std::memory_order_relaxed);
+        }
+        if (!TechniqueCostEnabled() && !BufferMissLog()) return;
+        if (TechniqueCostEnabled()) miss_reason = site;
+        static std::atomic<u32> logged{};
+        const u32 n = logged.fetch_add(1, std::memory_order_relaxed);
+        if (BufferMissLog() ? (n < 100 || (n & 4095) == 0) : n < 200) {
+            const VAddr ub = cache.UnifiedBase(), ue = cache.UnifiedEnd();
+            const u64 vt = np::lane_technique ? *reinterpret_cast<const u64*>(np::lane_technique) - IssImageBase() : 0;
+            // The size the command processor would bind (the guest mapping from `address` on).
+            const u64 mapped = g.memory ? g.memory->ClampRangeSize(address, raw_size ? raw_size : size) : 0;
+            std::fprintf(stderr,
+                         "NATIVE_BUFFER_MISS n=%u site=%u why=%u vtable=0x%llx stage=0x%llx address=0x%llx "
+                         "size=%llu raw_size=%llu mapped=%llu end=0x%llx heap=[0x%llx,0x%llx) "
+                         "in_heap_start=%d arena=%d\n",
+                         n, site, why, (unsigned long long)vt, (unsigned long long)stage,
+                         (unsigned long long)address, (unsigned long long)size,
+                         (unsigned long long)raw_size, (unsigned long long)mapped,
+                         (unsigned long long)(address + size), (unsigned long long)ub, (unsigned long long)ue,
+                         int(address >= ub && address < ue),
+                         int(bool(cache.PeekPublishedArena(address, u32(size)))));
+        }
     };
     // Anything failing below leaves the bindings unknown for the next draw.
     const auto fail = [&](Miss m) {
@@ -1189,12 +1555,50 @@ static np::DrawResult Record(np::Segment& s, void* regs_ptr, u64 key, const u32*
             info = vk::DescriptorBufferInfo{VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
             continue;
         }
+        // ISS_NATIVE_BUFFER_CLAMP: the range the command processor binds for this V# (its size
+        // clamped to the guest mapping). An unmapped start (0) stays a miss, as before.
+        u64 size = sharp.GetSize();
+        u64 raw_size = 0;
+        if (BufferClamp() && g.memory) {
+            const u64 clamped = g.memory->ClampRangeSize(sharp.base_address, size);
+            if (clamped != 0 && clamped < size) {
+                raw_size = size;
+                size = clamped;
+                g_buffer_clamped.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         vk::Buffer handle;
         u64 offset;
-        if (!resolve(sharp.base_address, sharp.GetSize(), handle, offset)) return fail(MissBuffer);
+        // ISS_TABLE_LEAN (ported from HayatoG/iss_pc 98f295b3, buffer_cache.h): only the prefix
+        // must be resident (and is the part synced before replay); the descriptor keeps the full
+        // size inside the same arena.
+        const bool lean = VideoCore::IsLeanHugeRead(size, stage.buffers[slot.desc].is_written);
+        if (lean && resolve(sharp.base_address, VideoCore::LeanPrefixBytes, handle, offset)) {
+            const auto arena = cache.PeekPublishedArena(sharp.base_address,
+                                                        u32(VideoCore::LeanPrefixBytes));
+            if (!arena || !arena.arena->IsInBounds(sharp.base_address, size))
+                return fail(MissBuffer);
+        } else if (lean) {
+            return fail(MissBuffer);
+        } else if (!resolve(sharp.base_address, size, handle, offset)) {
+            if (SnapshotMode() && size <= SnapshotMaxBytes && !stage.buffers[slot.desc].is_written) {
+                u64 ring_offset;
+                u8* dst = w->Upload(size, alignment, ring_offset);
+                if (!dst) return fail(MissRing);
+                std::memcpy(dst, reinterpret_cast<const void*>(sharp.base_address), size);
+                r.snapshots.push_back({sharp.base_address, u32(size), dst});
+                g_snap_recorded.fetch_add(1, std::memory_order_relaxed);
+                push.buf_offsets[slot.binding] = 0;
+                info = vk::DescriptorBufferInfo{w->ring, ring_offset, size};
+                continue;
+            }
+            buffer_miss(13, sharp.base_address, size, raw_size, stage.pgm_hash);
+            return fail(MissBuffer);
+        }
+        if (raw_size) g_buffer_clamped_resolved.fetch_add(1, std::memory_order_relaxed);
         const u64 aligned = Common::AlignDown(offset, alignment);
         push.buf_offsets[slot.binding] = u8(offset - aligned);
-        info = vk::DescriptorBufferInfo{handle, aligned, sharp.GetSize() + (offset - aligned)};
+        info = vk::DescriptorBufferInfo{handle, aligned, size + (offset - aligned)};
     }
     NativeMaterial::BuildWrites(*t, infos.data(), writes);
     if (pipeline->UsesPushDescriptors()) {
@@ -1223,8 +1627,10 @@ static np::DrawResult Record(np::Segment& s, void* regs_ptr, u64 key, const u32*
             vk::Buffer handle{};
             u64 offset = 0;
             if (buffer.base_address && buffer.GetSize() &&
-                !resolve(buffer.base_address, buffer.GetSize(), handle, offset))
+                !resolve(buffer.base_address, buffer.GetSize(), handle, offset)) {
+                buffer_miss(14, buffer.base_address, buffer.GetSize());
                 return fail(MissBuffer);
+            }
             handles.push_back(handle);
             offsets.push_back(offset);
         }
@@ -1236,8 +1642,10 @@ static np::DrawResult Record(np::Segment& s, void* regs_ptr, u64 key, const u32*
         vk::Buffer index_handle;
         u64 index_offset;
         if (!resolve(regs.index_base_address.Address<VAddr>(), u64(regs.num_indices) * index_size,
-                     index_handle, index_offset))
+                     index_handle, index_offset)) {
+            buffer_miss(15, regs.index_base_address.Address<VAddr>(), u64(regs.num_indices) * index_size);
             return fail(MissBuffer);
+        }
         cmd.bindIndexBuffer(index_handle, index_offset,
                             index16 ? vk::IndexType::eUint16 : vk::IndexType::eUint32);
     }
@@ -1265,8 +1673,10 @@ static np::DrawResult Record(np::Segment& s, void* regs_ptr, u64 key, const u32*
         // processor orders it after their writer, NativePassExecute).
         vk::Buffer args_handle;
         u64 args_offset;
-        if (!resolve(d.args_address, sizeof(VkDrawIndexedIndirectCommand), args_handle, args_offset))
+        if (!resolve(d.args_address, sizeof(VkDrawIndexedIndirectCommand), args_handle, args_offset)) {
+            buffer_miss(29, d.args_address, sizeof(VkDrawIndexedIndirectCommand));
             return fail(MissBuffer);
+        }
         cmd.drawIndexedIndirect(args_handle, args_offset, 1, sizeof(VkDrawIndexedIndirectCommand));
     } else if (d.autod) {
         // As the command processor's Draw(false): no index buffer, vertices from vertex_offset.
@@ -1308,6 +1718,36 @@ static bool Close(np::Segment& s) {
         }
     }
     reads.resize(merged);
+    // ISS_NATIVE_PASSES_CLEAN_MERGE (or its check): the arena reads' guest ranges merged where
+    // their tracker pages (VideoCore::BYTES_PER_PAGE) overlap or are adjacent, so a merged range
+    // covers no page that none of its reads covers.
+    r->clean_ranges.clear();
+    r->clean_merge_ok = false;
+    if ((CleanMerge() || CleanMergeCheck()) && !r->arena_reads.empty()) {
+        constexpr u64 Page = VideoCore::BYTES_PER_PAGE;
+        bool ok = true;
+        auto& ranges = r->clean_ranges;
+        for (const auto& a : r->arena_reads) {
+            if (a.size == 0) ok = false;
+            ranges.emplace_back(a.address, a.size);
+        }
+        std::sort(ranges.begin(), ranges.end());
+        size_t out = 0;
+        for (size_t i = 0; i < ranges.size(); ++i) {
+            if (out) {
+                auto& last = ranges[out - 1];
+                const u64 last_page_end = (last.first + last.second + Page - 1) / Page; // exclusive
+                if (ranges[i].first / Page <= last_page_end) {
+                    const u64 end = std::max(last.first + last.second, ranges[i].first + ranges[i].second);
+                    last.second = end - last.first;
+                    continue;
+                }
+            }
+            ranges[out++] = ranges[i];
+        }
+        ranges.resize(out);
+        r->clean_merge_ok = ok;
+    }
     auto& images = r->images;
     images.clear();
     for (const auto& t : r->templates)
@@ -1376,7 +1816,12 @@ constexpr const char* reject_names[13] = {"context", "user_data", "inherited", "
                                           "samplers", "arena", "targets", "textures", "formats",
                                           "env", "inherited_state", "dynamic", "assumed"};
 
+
 static void Report() {
+    if (SnapshotMode())
+        std::fprintf(stderr, "NATIVE_PASSES_SNAPSHOT recorded=%llu checked=%llu changed=%llu gpu_data=%llu\n",
+                     (unsigned long long)g_snap_recorded.load(), (unsigned long long)g_snap_checked.load(),
+                     (unsigned long long)g_snap_changed.load(), (unsigned long long)g_snap_gpu.load());
     std::fprintf(stderr,
                  "NATIVE_PASSES_GUARDS template_gate=%d learn_gated=%llu auto_draws=%llu depth_mix=%llu "
                  "(guard %s) classes=%u left[opaque=%llu depth=%llu blend=%llu]\n",
@@ -1517,10 +1962,65 @@ static void Report() {
                  (unsigned long long)cp_stats.relearn,
                  (unsigned long long)cp_stats.inherited_merged,
                  (unsigned long long)cp_stats.feedback_segments, rejects.c_str());
+    // Fase 2 passo 2 (FastFormats, LeanSurvey, LiveTargets, CleanMerge): uses and check differences.
+    if (FastFormats() || FastFormatsCheck() || LeanSurvey() || LeanSurveyCheck() || LiveTargets() ||
+        CleanMerge() || CleanMergeCheck() || LayerReuse() || LayerReuseCheck()) {
+        const auto& cs = g_cp_savings;
+        std::fprintf(stderr,
+                     "NATIVE_PASSES_CP_SAVINGS formats[fast=%llu checked=%llu diff=%llu] "
+                     "survey[lean=%llu live=%llu checked=%llu diff=%llu stale_only=%llu] "
+                     "merge[fast=%llu fallback=%llu reads=%llu ranges=%llu checked=%llu diff=%llu unsafe=%llu "
+                     "unsafe_stable=%llu] "
+                     "layer[reuse=%llu/%llu checked=%llu/%llu diff=%llu/%llu] "
+                     "switches[formats=%d%s survey=%d%s live=%d merge=%d%s layer=%d%s]\n",
+                     (unsigned long long)cs.formats_fast, (unsigned long long)cs.formats_checked,
+                     (unsigned long long)cs.formats_diff, (unsigned long long)cs.survey_lean,
+                     (unsigned long long)cs.survey_live, (unsigned long long)cs.survey_checked,
+                     (unsigned long long)cs.survey_diff, (unsigned long long)cs.survey_stale_only,
+                     (unsigned long long)cs.merge_fast, (unsigned long long)cs.merge_fallback,
+                     (unsigned long long)cs.merge_reads, (unsigned long long)cs.merge_ranges,
+                     (unsigned long long)cs.merge_checked, (unsigned long long)cs.merge_diff,
+                     (unsigned long long)cs.merge_unsafe, (unsigned long long)cs.merge_unsafe_stable,
+                     (unsigned long long)cs.layer_keys_reuse, (unsigned long long)cs.layer_formats_reuse,
+                     (unsigned long long)cs.layer_keys_checked, (unsigned long long)cs.layer_formats_checked,
+                     (unsigned long long)cs.layer_keys_diff, (unsigned long long)cs.layer_formats_diff,
+                     int(FastFormats()), FastFormatsCheck() ? "+check" : "", int(LeanSurvey()),
+                     LeanSurveyCheck() ? "+check" : "", int(LiveTargets()), int(CleanMerge()),
+                     CleanMergeCheck() ? "+check" : "", int(LayerReuse()),
+                     LayerReuseCheck() ? "+check" : "");
+    }
+    // iss A2 (always): the segments whose targets were the previous one's but for the layer or
+    // mip of a view (cand), and the very same targets (same), of those that reached the target
+    // setup (seen); frames with a candidate and the most in one frame.
+    if (const auto& cs = g_cp_savings; cs.layer_seen) {
+        std::fprintf(stderr,
+                     "NATIVE_PASSES_LAYER_RUNS seen=%llu cand=%llu same=%llu frames=%llu "
+                     "max_frame=%llu reuse=%d%s\n",
+                     (unsigned long long)cs.layer_seen, (unsigned long long)cs.layer_cand,
+                     (unsigned long long)cs.layer_same, (unsigned long long)cs.layer_frames,
+                     (unsigned long long)cs.layer_max_frame, int(LayerReuse()),
+                     LayerReuseCheck() ? "+check" : "");
+    }
     np::Report();
     NativeMaterialReport();
 }
 } // namespace NativePasses
+
+// Per flip CSV of native_passes.cpp (ISS_NATIVE_FRAMES): the recorder's misses by reason
+// (miss_names order) and the learn requests the template gate held back.
+extern "C" void IssNativeMissCounters(std::uint64_t* out) {
+    for (u32 m = 0; m < NativePasses::MissCount; ++m)
+        out[m] = NativePasses::engine_stats.miss[m].load(std::memory_order_relaxed);
+    out[NativePasses::MissCount] = NativePasses::g_learn_gated.load(std::memory_order_relaxed);
+    for (u32 i = 0; i < 7; ++i)
+        out[NativePasses::MissCount + 1 + i] = NativePasses::g_buffer_why[i].load(std::memory_order_relaxed);
+    for (u32 i = 0; i < 4; ++i)
+        out[NativePasses::MissCount + 8 + i] = NativePasses::g_buffer_site[i].load(std::memory_order_relaxed);
+    // ISS_NATIVE_BUFFER_CLAMP (appended last: buf_clamped, buf_clamped_resolved).
+    out[NativePasses::MissCount + 12] = NativePasses::g_buffer_clamped.load(std::memory_order_relaxed);
+    out[NativePasses::MissCount + 13] =
+        NativePasses::g_buffer_clamped_resolved.load(std::memory_order_relaxed);
+}
 
 namespace NativeCompute {
 static void Install(iss::native_passes::Callbacks& callbacks);
@@ -1541,6 +2041,19 @@ void Rasterizer::NativePassesSetup() {
     g.buffer_cache = &buffer_cache;
     g.pipeline_cache = &pipeline_cache;
     g.texture_cache = &texture_cache;
+    g.memory = memory;
+    std::fprintf(stderr, "NATIVE_BUFFER_CLAMP %s (miss log %s)\n", BufferClamp() ? "on" : "off",
+                 BufferMissLog() ? "on" : "off");
+    std::fprintf(stderr,
+                 "NATIVE_PASSES_CP_SAVINGS fast_formats=%d%s lean_survey=%d%s live_targets=%d "
+                 "clean_merge=%d%s layer_reuse=%d%s\n",
+                 int(FastFormats()), FastFormatsCheck() ? "+check" : "", int(LeanSurvey()),
+                 LeanSurveyCheck() ? "+check" : "", int(LiveTargets()), int(CleanMerge()),
+                 CleanMergeCheck() ? "+check" : "", int(LayerReuse()),
+                 LayerReuseCheck() ? "+check" : "");
+    if (LayerReuse() || LayerReuseCheck()) // iss A2
+        std::fprintf(stderr, "NATIVE_PASSES_LAYER_REUSE on%s (keys and formats of repeated targets)\n",
+                     LayerReuseCheck() ? " (check: the old way decides)" : "");
     Shader::Info::ud_snapshots_used.store(true, std::memory_order_relaxed);
     g.ready.store(true, std::memory_order_release);
     const auto& regs = DrawRegs();
@@ -1570,6 +2083,7 @@ bool Rasterizer::NativePassExecute(iss::native_passes::Segment& s,
                                    const std::function<void(const u32*)>& begin_draw,
                                    const std::function<void()>& end_draw, u64& tick) {
     const iss::cp_path::Scope cp_path_scope{iss::cp_path::RecorderExecute};
+    const TechniqueCostScope technique_cost{s.technique, u32(s.draw_packets.size()), true, &DrawRegs()};
     using namespace NativePasses;
     auto& c = cp_stats;
     // Every 10 s at most (was every 1024 segments: ~200 lines a second on this thread).
@@ -1580,8 +2094,16 @@ bool Rasterizer::NativePassExecute(iss::native_passes::Segment& s,
         Report();
     }
     const bool indirect_first = ((s.first_draw[0] >> 8) & 0xFF) == 0x25;
+    // iss A2 ISS_NATIVE_PASSES_LAYER_REUSE_CHECK: the keys reuse said "pass" and the old checks
+    // are still running: a rejection by them is a difference.
+    bool layer_keys_pending = false;
     const auto reject = [&](Reject why) {
+        if (layer_keys_pending) [[unlikely]] {
+            ++g_cp_savings.layer_keys_diff;
+            layer_keys_pending = false;
+        }
         ++c.reject[why];
+        if (TechniqueCostEnabled()) TechniqueReasonAdd(s.technique, 16 + u32(why), u32(s.draw_packets.size()));
         if (indirect_first) ++c.indirect_reject[why];
         return false;
     };
@@ -1591,6 +2113,24 @@ bool Rasterizer::NativePassExecute(iss::native_passes::Segment& s,
         occlusion.HasOpen() || buffer_cache.HasComputeQueue() ||
         !instance.IsVertexInputDynamicState() || iss::hazard_probe::Enabled())
         return reject(RejectEnv);
+    // ISS_NATIVE_ARENA_PREFAULT / ISS_NATIVE_COMPUTE_PREFAULT (ported from HayatoG/iss_pc): the
+    // ranges the pool threads missed are made resident here, on the command processor.
+    if (auto& m = Misses(); m.pending.load(std::memory_order_acquire)) {
+        std::vector<std::pair<VAddr, u32>> ranges;
+        {
+            std::scoped_lock lock{m.mutex};
+            ranges.swap(m.ranges);
+            m.queued.clear();
+            m.pending.store(false, std::memory_order_relaxed);
+        }
+        static std::atomic<u64> prefaulted{}, refused{}, batches{};
+        for (const auto& [address, size] : ranges)
+            (buffer_cache.PrefaultArena(address, size) ? prefaulted : refused)
+                .fetch_add(1, std::memory_order_relaxed);
+        if ((batches.fetch_add(1, std::memory_order_relaxed) & 255) == 0)
+            std::fprintf(stderr, "NATIVE_ARENA_PREFAULT ranges=%llu refused=%llu\n",
+                         (unsigned long long)prefaulted.load(), (unsigned long long)refused.load());
+    }
     auto* r = static_cast<Rec*>(s.recording);
     if (!r || r->templates.empty()) return reject(RejectPipeline);
     iss::cp_path::Switch(iss::cp_path::RecChain);
@@ -1598,6 +2138,14 @@ bool Rasterizer::NativePassExecute(iss::native_passes::Segment& s,
     // The first draw's registers the lane wrote are these, and every key the segment used was
     // learned with the words it inherits here.
     if (r->keys.empty()) return reject(RejectContext);
+    // ISS_CP_PATH_FRAMES (with ISS_CP_PATH_CYCLES=1): what the segment checks walk (np_* columns)
+    // and the inclusive time of the key checks (rec_keys_ms).
+    iss::cp_path::AddCount(iss::cp_path::CntSegChecked, 1);
+    iss::cp_path::AddCount(iss::cp_path::CntKeys, r->keys.size());
+    iss::cp_path::AddCount(iss::cp_path::CntArenaReads, r->arena_reads.size());
+    iss::cp_path::AddCount(iss::cp_path::CntImages, r->images.size());
+    iss::cp_path::AddCount(iss::cp_path::CntTemplates, r->templates.size());
+    iss::cp_path::DetailScope keys_detail{iss::cp_path::DetKeys};
     // ISS_NATIVE_PASSES_FAST_KEYS (default on, =0 off): the state words once for every key below.
     // Validated with ISS_NATIVE_PASSES_FAST_KEYS_CHECK=1: 19.9 M checks, 0 differences (fk-check,
     // city, 2026-10-19).
@@ -1623,16 +2171,43 @@ bool Rasterizer::NativePassExecute(iss::native_passes::Segment& s,
             std::fprintf(stderr, "FAST_KEYS_CHECK checks=%llu diffs=%llu\n",
                          (unsigned long long)checks, (unsigned long long)diffs);
     }
+    // iss BEGIN A2 ISS_NATIVE_PASSES_LAYER_REUSE (keys): the state words, the keys with their masks
+    // and the learned keys are those of the last segment whose key checks passed: its first key
+    // (before IndirectKey) is this one's and every inherited words check passes again. The fast
+    // keys check mode keeps the old way alone.
+    auto& lr = g_layer;
+    const bool layer_keys_try = (LayerReuse() || LayerReuseCheck()) && fast_keys && !fast_check;
+    const bool layer_keys_hit =
+        layer_keys_try && lr.keys_valid && lr.keys_learned == g_learned_generation &&
+        lr.keys == r->keys &&
+        std::memcmp(lr.state_words.data(), state_words.data(), sizeof(StateWordArray)) == 0;
+    const bool layer_keys_skip = layer_keys_hit && LayerReuse() && !LayerReuseCheck();
+    // Check mode: the first key's value is compared here; the inherited checks' rejections are
+    // differences (layer_keys_pending, set just before them). Rejections by the comparisons the
+    // reuse also makes (first key against the lane's, assumed words) are not.
+    const bool layer_keys_checking = layer_keys_hit && LayerReuseCheck();
+    bool layer_keys_diffed = false;
+    if (layer_keys_checking) ++g_cp_savings.layer_keys_checked;
+    if (layer_keys_skip) ++g_cp_savings.layer_keys_reuse;
+    u64 layer_first_key = 0;
+    // iss END A2 (keys, first part)
     {
-        u64 first_key = fast_keys ? MaskedKeyWords(state_words, r->keys.front().second.data())
-                                  : MaskedKey(regs, r->keys.front().second.data());
+        u64 first_key = layer_keys_skip ? lr.first_key
+                        : fast_keys     ? MaskedKeyWords(state_words, r->keys.front().second.data())
+                                        : MaskedKey(regs, r->keys.front().second.data());
+        if (layer_keys_checking && first_key != lr.first_key) [[unlikely]] {
+            ++g_cp_savings.layer_keys_diff; // iss A2 check: counted once per segment
+            layer_keys_diffed = true;
+        }
+        layer_first_key = first_key;
         if (((s.first_draw[0] >> 8) & 0xFF) == 0x25)
             first_key = np::IndirectKey(first_key, s.first_draw[2], s.first_draw[3]);
         if (first_key != s.first_context) return reject(RejectContext);
     }
     // The words the lane assumed are this command buffer's here (its draws used them).
     if (AssumedHash(regs) != r->lane_assumed) return reject(RejectAssumed);
-    {
+    layer_keys_pending = layer_keys_checking && !layer_keys_diffed; // iss A2 check
+    if (!layer_keys_skip) {
         auto& learned = LearnedKeys();
         const std::array<u32, np::MaskWords>* last_mask = nullptr;
         u64 inherited = 0;
@@ -1641,6 +2216,7 @@ bool Rasterizer::NativePassExecute(iss::native_passes::Segment& s,
                 inherited = fast_keys ? InheritedHashWords(state_words, mask.data())
                                       : InheritedHash(regs, mask.data());
                 last_mask = &mask;
+                iss::cp_path::AddCount(iss::cp_path::CntMasks, 1);
             }
             const auto it = learned.inherited.find(key);
             if (it == learned.inherited.end() ||
@@ -1658,6 +2234,16 @@ bool Rasterizer::NativePassExecute(iss::native_passes::Segment& s,
             }
         }
     }
+    // iss A2 (keys): the checks passed; a miss keeps what they were made with for the next one.
+    layer_keys_pending = false;
+    if (layer_keys_try && !layer_keys_hit) {
+        lr.keys_valid = true;
+        lr.keys_learned = g_learned_generation;
+        lr.first_key = layer_first_key;
+        lr.state_words = state_words;
+        lr.keys = r->keys;
+    }
+    keys_detail.Stop();
     // The user data the first draw read: the words the lane wrote (the engine writes every table
     // pointer a draw reads, eboot 0x14AD0; the others are leftovers of other programs), all of
     // them with ISS_NATIVE_PASSES_STRICT_UD=1.
@@ -1716,33 +2302,123 @@ bool Rasterizer::NativePassExecute(iss::native_passes::Segment& s,
         const char* p = std::getenv("ISS_NATIVE_PASSES_SYNC_READS");
         return !p || p[0] != '0';
     }();
-    for (const auto& a : r->arena_reads) {
-        if (!buffer_cache.IsRegionCpuClean(a.address, a.size)) {
-            if (!sync_reads) return reject(RejectArena);
-            const auto [buffer, offset] = buffer_cache.SyncReadInPlace(a.address, u32(a.size));
-            if (buffer != a.arena || offset != a.offset) return reject(RejectArena);
-            ++c.synced_reads;
-            continue;
+    iss::cp_path::DetailScope arena_detail{iss::cp_path::DetArena};
+    // ISS_NATIVE_PASSES_CLEAN_MERGE: every read is CPU clean when every merged page range is
+    // (Rec::clean_ranges); otherwise the loop below checks each read as before. The check mode
+    // compares both answers and keeps the per read loop.
+    bool reads_clean = false;
+    if ((CleanMerge() || CleanMergeCheck()) && r->clean_merge_ok && !r->clean_ranges.empty()) {
+        bool merged_clean = true;
+        for (const auto& [address, size] : r->clean_ranges)
+            if (!buffer_cache.IsRegionCpuClean(address, size)) {
+                merged_clean = false;
+                break;
+            }
+        iss::cp_path::AddCount(iss::cp_path::CntCleanRanges, r->clean_ranges.size());
+        auto& cs = g_cp_savings;
+        if (CleanMergeCheck()) {
+            bool each_clean = true;
+            for (const auto& a : r->arena_reads)
+                each_clean = each_clean && buffer_cache.IsRegionCpuClean(a.address, a.size);
+            ++cs.merge_checked;
+            cs.merge_diff += each_clean != merged_clean;
+            if (merged_clean && !each_clean) {
+                ++cs.merge_unsafe;
+                bool again = true;
+                for (const auto& [address, size] : r->clean_ranges)
+                    if (!buffer_cache.IsRegionCpuClean(address, size)) {
+                        again = false;
+                        break;
+                    }
+                bool each_again = true;
+                for (const auto& a : r->arena_reads)
+                    each_again = each_again && buffer_cache.IsRegionCpuClean(a.address, a.size);
+                cs.merge_unsafe_stable += again && !each_again;
+            }
+        } else {
+            reads_clean = merged_clean;
+            ++(merged_clean ? cs.merge_fast : cs.merge_fallback);
+            cs.merge_reads += r->arena_reads.size();
+            cs.merge_ranges += r->clean_ranges.size();
         }
-        if (arenas_same) continue;
-        const auto arena = buffer_cache.PeekPublishedArena(a.address, u32(a.size));
-        if (!arena || arena.arena->Handle() != a.handle || arena.offset != a.offset ||
-            arena.arena != a.arena)
+    }
+    if (!reads_clean || !arenas_same) {
+        for (const auto& a : r->arena_reads) {
+            if (!reads_clean && !buffer_cache.IsRegionCpuClean(a.address, a.size)) {
+                if (!sync_reads) return reject(RejectArena);
+                const auto [buffer, offset] = buffer_cache.SyncReadInPlace(a.address, u32(a.size));
+                if (buffer != a.arena || offset != a.offset) return reject(RejectArena);
+                ++c.synced_reads;
+                continue;
+            }
+            if (arenas_same) continue;
+            const auto arena = buffer_cache.PeekPublishedArena(a.address, u32(a.size));
+            if (!arena || arena.arena->Handle() != a.handle || arena.offset != a.offset ||
+                arena.arena != a.arena)
+                return reject(RejectArena);
+        }
+    }
+    arena_detail.Stop();
+    for (const auto& snap : r->snapshots) {
+        g_snap_checked.fetch_add(1, std::memory_order_relaxed);
+        if (buffer_cache.HasGpuData(snap.address, snap.size)) {
+            g_snap_gpu.fetch_add(1, std::memory_order_relaxed);
             return reject(RejectArena);
+        }
+        if (std::memcmp(reinterpret_cast<const void*>(snap.address), snap.copy, snap.size) != 0) {
+            g_snap_changed.fetch_add(1, std::memory_order_relaxed);
+            return reject(RejectArena);
+        }
     }
 
     // As Draw does before each draw.
     iss::cp_path::Switch(iss::cp_path::RecTargets);
-    DrainDrawPipe(5);
-    SubmitFeedbackBatch(scheduler);
-    PeriodicSubmit(scheduler);
-    scheduler.PopPendingOperations();
+    {
+        const iss::cp_path::DetailScope pre_detail{iss::cp_path::DetPre};
+        DrainDrawPipe(5);
+        SubmitFeedbackBatch(scheduler);
+        PeriodicSubmit(scheduler);
+        scheduler.PopPendingOperations();
+    }
 
     // The render targets, as the first template's pipeline sets them up for the first draw.
     const auto& first = *r->templates.front();
     const auto* pipeline = first.pipeline;
     ResetBindings(false);
     PrepareRenderState(pipeline);
+    // iss BEGIN A2 ISS_NATIVE_PASSES_LAYER_REUSE (always counted): this segment's targets against
+    // the previous segment's that reached this point (NATIVE_PASSES_LAYER_RUNS).
+    LayerTargets layer_targets;
+    u32 layer_class = 0;
+    {
+        layer_targets.pipeline = pipeline;
+        layer_targets.live_colors =
+            std::min<u32>(u32(std::bit_width(pipeline->GetGraphicsKey().mrt_mask)),
+                          AmdGpu::NUM_COLOR_BUFFERS);
+        for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
+            layer_targets.cb_id[cb] = cb_descs[cb].first;
+            if (cb_descs[cb].first) layer_targets.cb_view[cb] = cb_descs[cb].second.view_info;
+        }
+        layer_targets.db_id = db_desc.first;
+        if (db_desc.first) layer_targets.db_view = db_desc.second.view_info;
+        auto& cs = g_cp_savings;
+        ++cs.layer_seen;
+        if (g_layer.last_valid) layer_class = CompareLayerTargets(layer_targets, g_layer.last);
+        const u64 frame = Common::Perf::GuestFrameCounter().load(std::memory_order_relaxed);
+        if (frame != g_layer.frame) {
+            g_layer.frame = frame;
+            g_layer.frame_cand = 0;
+        }
+        if (layer_class == 1) ++cs.layer_same;
+        if (layer_class == 2) {
+            ++cs.layer_cand;
+            if (g_layer.frame_cand++ == 0) ++cs.layer_frames;
+            cs.layer_max_frame = std::max(cs.layer_max_frame, g_layer.frame_cand);
+        }
+        g_layer.last = layer_targets;
+        g_layer.last_valid = true;
+    }
+    // iss END A2 (count)
     for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb)
         if (cb_descs[cb].first &&
             texture_cache.IsMetaCleared(regs.color_buffers[cb].CmaskAddress(),
@@ -1756,18 +2432,22 @@ bool Rasterizer::NativePassExecute(iss::native_passes::Segment& s,
         return reject(RejectTargets);
     }
     // Textures checked after the targets are marked (a texture that is a target is feedback).
-    for (const auto& t : r->templates) {
-        bool stale = false;
-        if (!NativeMaterial::TexturesValid(texture_cache, *t, stale)) {
-            if (stale) NativeMaterialDrop(t->key);
-            ResetBindings(false);
-            return reject(RejectTextures);
+    {
+        const iss::cp_path::DetailScope texvalid_detail{iss::cp_path::DetTexValid};
+        for (const auto& t : r->templates) {
+            bool stale = false;
+            if (!NativeMaterial::TexturesValid(texture_cache, *t, stale)) {
+                if (stale) NativeMaterialDrop(t->key);
+                ResetBindings(false);
+                return reject(RejectTextures);
+            }
         }
     }
     // FeedbackNative: the segment samples its own color targets, drawn as the command processor
     // draws such draws (set below).
     bool feedback_ok = false;
     {
+        const iss::cp_path::DetailScope survey_detail{iss::cp_path::DetSurvey};
         // Survey: a texture of the segment that is another image over an attachment's memory
         // (aliasing), or the attachment itself.
         const u32 cls = r->classes & 7;
@@ -1778,28 +2458,114 @@ bool Rasterizer::NativePassExecute(iss::native_passes::Segment& s,
             return a.guest_address < b.guest_address + b.guest_size &&
                    b.guest_address < a.guest_address + a.guest_size;
         };
-        bool alias_color = false, alias_depth = false, same = false;
+        bool alias_color = false, alias_depth = false, same = false, depth_texture = false;
         // The Vulkan images the attachments are (two cache images can share one backing).
         boost::container::static_vector<vk::Image, 9> attached;
-        for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb)
-            if (cb_descs[cb].first) attached.push_back(texture_cache.GetImage(cb_descs[cb].first).GetImage());
-        if (db_desc.first) attached.push_back(texture_cache.GetImage(db_desc.first).GetImage());
-        for (const auto* cap : r->images) {
-            if (std::find(attached.begin(), attached.end(),
-                          texture_cache.GetImage(cap->id).GetImage()) != attached.end()) {
-                if (!same) g_alias.same_vkimage.fetch_add(1, std::memory_order_relaxed);
-                same = true;
+        // ISS_NATIVE_PASSES_LEAN_SURVEY / ISS_NATIVE_PASSES_LIVE_TARGETS: each target looked up
+        // once, then each texture once (the old way looked the target and the texture up again
+        // for every pair). lean_attached: per texture of r->images, bit 1 its Vulkan image is one
+        // of an attachment slot's (all eight slots and the depth, as `attached`), bit 2 one of a
+        // live slot's (LiveTargets).
+        // The check mode (LeanSurveyCheck) wins over both: the old survey decides.
+        const bool live_mode = LiveTargets() && !LeanSurveyCheck();
+        const bool lean = (LeanSurvey() || live_mode) && !LeanSurveyCheck();
+        const u32 live_colors =
+            std::min<u32>(u32(std::bit_width(pipeline->GetGraphicsKey().mrt_mask)),
+                          AmdGpu::NUM_COLOR_BUFFERS); // as PrepareRenderState / BeginRendering
+        static thread_local std::vector<u8> lean_attached;
+        bool l_color[2]{}, l_depth[2]{}, l_same[2]{}, l_vk[2]{}, l_depth_texture = false;
+        if (lean || LeanSurveyCheck()) {
+            struct SurveyTarget {
+                VideoCore::ImageId id;
+                VAddr lo, hi;
+                vk::Image vk_image;
+                bool live, depth;
+            };
+            boost::container::static_vector<SurveyTarget, 9> targets;
+            for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb)
+                if (const auto id = cb_descs[cb].first) {
+                    auto& image = texture_cache.GetImage(id);
+                    targets.push_back({id, VAddr(image.info.guest_address),
+                                       VAddr(image.info.guest_address + image.info.guest_size),
+                                       image.GetImage(), cb < live_colors, false});
+                }
+            if (const auto id = db_desc.first) {
+                auto& image = texture_cache.GetImage(id);
+                targets.push_back({id, VAddr(image.info.guest_address),
+                                   VAddr(image.info.guest_address + image.info.guest_size),
+                                   image.GetImage(), true, true});
             }
-            for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
-                const auto target = cb_descs[cb].first;
-                if (!target) continue;
-                if (target == cap->id) same = true;
-                else if (overlaps(target, cap->id)) alias_color = true;
+            lean_attached.assign(r->images.size(), 0);
+            for (size_t i = 0; i < r->images.size(); ++i) {
+                const auto* cap = r->images[i];
+                auto& image = texture_cache.GetImage(cap->id);
+                const vk::Image vk_image = image.GetImage();
+                const VAddr lo = image.info.guest_address, hi = lo + image.info.guest_size;
+                l_depth_texture |= bool(image.info.props.is_depth);
+                for (const auto& t : targets) {
+                    // [0]: every slot (the old survey), [1]: the live ones.
+                    for (u32 k = 0; k < 2; ++k) {
+                        if (k == 1 && !t.live) continue;
+                        if (t.vk_image == vk_image) {
+                            l_vk[k] = true;
+                            lean_attached[i] = u8(lean_attached[i] | (1u << k));
+                        }
+                        if (t.id == cap->id) l_same[k] = true;
+                        else if (t.lo < hi && lo < t.hi) (t.depth ? l_depth[k] : l_color[k]) = true;
+                    }
+                }
             }
-            if (const auto target = db_desc.first) {
-                if (target == cap->id) same = true;
-                else if (overlaps(target, cap->id)) alias_depth = true;
+            auto& cs = g_cp_savings;
+            const bool flagged_all = l_vk[0] || l_same[0] || l_color[0] || l_depth[0];
+            const bool flagged_live = l_vk[1] || l_same[1] || l_color[1] || l_depth[1];
+            if (flagged_all && !flagged_live) ++cs.survey_stale_only;
+        }
+        if (!lean) {
+            for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb)
+                if (cb_descs[cb].first) attached.push_back(texture_cache.GetImage(cb_descs[cb].first).GetImage());
+            if (db_desc.first) attached.push_back(texture_cache.GetImage(db_desc.first).GetImage());
+            for (const auto* cap : r->images) {
+                if (std::find(attached.begin(), attached.end(),
+                              texture_cache.GetImage(cap->id).GetImage()) != attached.end()) {
+                    if (!same) g_alias.same_vkimage.fetch_add(1, std::memory_order_relaxed);
+                    same = true;
+                }
+                for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
+                    const auto target = cb_descs[cb].first;
+                    if (!target) continue;
+                    if (target == cap->id) same = true;
+                    else if (overlaps(target, cap->id)) alias_color = true;
+                }
+                if (const auto target = db_desc.first) {
+                    if (target == cap->id) same = true;
+                    else if (overlaps(target, cap->id)) alias_depth = true;
+                }
             }
+            for (const auto* cap : r->images)
+                if (texture_cache.GetImage(cap->id).info.props.is_depth) depth_texture = true;
+            if (LeanSurveyCheck()) {
+                // The lean survey over every slot must give the same flags and the same per
+                // texture attachment test as the loops above.
+                auto& cs = g_cp_savings;
+                ++cs.survey_checked;
+                bool diff = alias_color != l_color[0] || alias_depth != l_depth[0] ||
+                            same != (l_vk[0] || l_same[0]) || depth_texture != l_depth_texture;
+                for (size_t i = 0; i < r->images.size() && !diff; ++i)
+                    diff = (std::find(attached.begin(), attached.end(),
+                                      texture_cache.GetImage(r->images[i]->id).GetImage()) !=
+                            attached.end()) != bool(lean_attached[i] & 1u);
+                cs.survey_diff += diff;
+            }
+        } else {
+            // The old loop counted same_vkimage once per segment with a texture whose Vulkan image
+            // is an attachment's (a texture that is a target by id is one too).
+            const u32 k = live_mode ? 1u : 0u;
+            alias_color = l_color[k];
+            alias_depth = l_depth[k];
+            same = l_vk[k] || l_same[k];
+            depth_texture = l_depth_texture;
+            if (l_vk[k]) g_alias.same_vkimage.fetch_add(1, std::memory_order_relaxed);
+            ++(live_mode ? g_cp_savings.survey_live : g_cp_savings.survey_lean);
         }
         if (alias_color) g_alias.alias_color[cls].fetch_add(1, std::memory_order_relaxed);
         if (alias_depth) g_alias.alias_depth[cls].fetch_add(1, std::memory_order_relaxed);
@@ -1835,9 +2601,7 @@ bool Rasterizer::NativePassExecute(iss::native_passes::Segment& s,
         // compression metadata goes stale and a later draw stalls the GPU: the blended-segment
         // hangs of 2026-10-16/17). TexturesValid's generation fast path skips its is_target check,
         // so this runs on every execution. Only blended segments had them (survey 16:03).
-        bool depth_texture = false;
-        for (const auto* cap : r->images)
-            if (texture_cache.GetImage(cap->id).info.props.is_depth) depth_texture = true;
+        // (depth_texture: computed above, with the survey.)
         if (depth_texture) {
             g_alias.depth_textures[cls].fetch_add(1, std::memory_order_relaxed);
             if (NoDepthTextures()) {
@@ -1856,14 +2620,18 @@ bool Rasterizer::NativePassExecute(iss::native_passes::Segment& s,
         }
         if (seg_feedback) {
             feedback_ok = FeedbackNative() && all_feedback && !alias_color && !alias_depth;
-            for (const auto* cap : r->images) {
+            // LiveTargets: only the slots the segment attaches (see the survey above).
+            const u32 color_slots = live_mode ? live_colors : AmdGpu::NUM_COLOR_BUFFERS;
+            for (size_t i = 0; i < r->images.size(); ++i) {
+                const auto* cap = r->images[i];
                 if (!feedback_ok) break;
                 bool color_target = false;
-                for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb)
+                for (u32 cb = 0; cb < color_slots; ++cb)
                     color_target |= cb_descs[cb].first && cb_descs[cb].first == cap->id;
                 const bool attached_vk =
-                    std::find(attached.begin(), attached.end(),
-                              texture_cache.GetImage(cap->id).GetImage()) != attached.end();
+                    lean ? bool(lean_attached[i] & (live_mode ? 2u : 1u))
+                         : std::find(attached.begin(), attached.end(),
+                                     texture_cache.GetImage(cap->id).GetImage()) != attached.end();
                 if ((cap->feedback && !color_target) || (attached_vk && !(cap->feedback && color_target)) ||
                     (db_desc.first && db_desc.first == cap->id))
                     feedback_ok = false;
@@ -1898,24 +2666,102 @@ bool Rasterizer::NativePassExecute(iss::native_passes::Segment& s,
         return reject(RejectTargets);
     }
     if (feedback_ok) ++c.feedback_segments;
-    bool formats_equal = render.num_color_attachments == first.num_colors;
-    for (u32 cb = 0; formats_equal && cb < first.num_colors; ++cb) {
+    iss::cp_path::DetailScope formats_detail{iss::cp_path::DetFormats};
+    // ISS_NATIVE_PASSES_FAST_FORMATS: the attached view's format is its description's (see
+    // FastFormats); the check mode looks the view up as before, decides with it and counts the
+    // differences.
+    const bool fast_formats = FastFormats() && !FastFormatsCheck();
+    if (fast_formats) ++g_cp_savings.formats_fast;
+    const auto view_format = [&](vk::Format looked_up, vk::Format described) {
+        if (FastFormatsCheck()) {
+            ++g_cp_savings.formats_checked;
+            g_cp_savings.formats_diff += looked_up != described;
+        }
+        return looked_up;
+    };
+    // iss BEGIN A2 ISS_NATIVE_PASSES_LAYER_REUSE (formats): the targets BeginRendering attached
+    // (it may have found an image again) are those of the last segment whose formats matched, but
+    // for the layer or mip of their views (same images, same view formats), with the same
+    // attachments and a first template of the same formats: they match again. FindRenderTarget
+    // returns a view whose description equals the one asked for, so its format is the
+    // description's (the FAST_FORMATS invariant, checked by its own check mode).
+    LayerTargets layer_fmt_targets;
+    u32 layer_fmt_views = 0;
+    bool layer_fmt_depth_view = false;
+    const bool layer_fmt_try = LayerReuse() || LayerReuseCheck();
+    bool layer_fmt_hit = false;
+    if (layer_fmt_try) {
+        layer_fmt_targets.pipeline = pipeline;
+        layer_fmt_targets.live_colors = layer_targets.live_colors;
+        for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
+            layer_fmt_targets.cb_id[cb] = cb_descs[cb].first;
+            if (cb_descs[cb].first) layer_fmt_targets.cb_view[cb] = cb_descs[cb].second.view_info;
+        }
+        layer_fmt_targets.db_id = db_desc.first;
+        if (db_desc.first) layer_fmt_targets.db_view = db_desc.second.view_info;
+        for (u32 cb = 0; cb < render.num_color_attachments && cb < render.color_attachments.size(); ++cb)
+            if (render.color_attachments[cb].image_view) layer_fmt_views |= 1u << cb;
+        const auto& depth = render.depth_stencil_attachment;
+        layer_fmt_depth_view = (depth.has_depth || depth.has_stencil) && bool(db_desc.first);
+        layer_fmt_hit = lr.formats_valid && lr.formats_colors == render.num_color_attachments &&
+                        lr.formats_views == layer_fmt_views &&
+                        lr.formats_depth_view == layer_fmt_depth_view &&
+                        lr.formats_has_depth == bool(depth.has_depth) &&
+                        lr.formats_has_stencil == bool(depth.has_stencil) &&
+                        lr.formats_template_colors == first.num_colors &&
+                        lr.formats_template_color_formats == first.color_formats &&
+                        lr.formats_template_depth == first.depth_format &&
+                        lr.formats_template_stencil == first.stencil_format &&
+                        CompareLayerTargets(layer_fmt_targets, lr.formats_targets) != 0;
+    }
+    const bool layer_fmt_skip = layer_fmt_hit && LayerReuse() && !LayerReuseCheck();
+    if (layer_fmt_skip) ++g_cp_savings.layer_formats_reuse;
+    // iss END A2 (formats, first part)
+    bool formats_equal = layer_fmt_skip || render.num_color_attachments == first.num_colors;
+    for (u32 cb = 0; !layer_fmt_skip && formats_equal && cb < first.num_colors; ++cb) {
         const auto& [image_id, desc] = cb_descs[cb];
-        const auto format = render.color_attachments[cb].image_view && image_id
-                                ? texture_cache.FindRenderTarget(image_id, desc).info.format
-                                : vk::Format::eUndefined;
+        const auto format =
+            render.color_attachments[cb].image_view && image_id
+                ? (fast_formats ? desc.view_info.format
+                                : view_format(texture_cache.FindRenderTarget(image_id, desc).info.format,
+                                              desc.view_info.format))
+                : vk::Format::eUndefined;
         formats_equal = format == first.color_formats[cb];
     }
-    if (formats_equal) {
+    if (formats_equal && !layer_fmt_skip) {
         const auto& depth = render.depth_stencil_attachment;
         vk::Format depth_format{}, stencil_format{};
         if ((depth.has_depth || depth.has_stencil) && db_desc.first) {
-            const auto format = texture_cache.FindDepthTarget(db_desc.first, db_desc.second).info.format;
+            const auto format =
+                fast_formats ? db_desc.second.view_info.format
+                             : view_format(texture_cache.FindDepthTarget(db_desc.first, db_desc.second).info.format,
+                                           db_desc.second.view_info.format);
             depth_format = depth.has_depth ? format : vk::Format::eUndefined;
             stencil_format = depth.has_stencil ? format : vk::Format::eUndefined;
         }
         formats_equal = depth_format == first.depth_format && stencil_format == first.stencil_format;
     }
+    // iss BEGIN A2 (formats): the check mode's difference, or a miss that matched kept.
+    if (layer_fmt_hit && LayerReuseCheck()) {
+        ++g_cp_savings.layer_formats_checked;
+        g_cp_savings.layer_formats_diff += !formats_equal;
+    }
+    if (layer_fmt_try && !layer_fmt_hit && formats_equal) {
+        const auto& depth = render.depth_stencil_attachment;
+        lr.formats_valid = true;
+        lr.formats_targets = layer_fmt_targets;
+        lr.formats_colors = render.num_color_attachments;
+        lr.formats_views = layer_fmt_views;
+        lr.formats_depth_view = layer_fmt_depth_view;
+        lr.formats_has_depth = bool(depth.has_depth);
+        lr.formats_has_stencil = bool(depth.has_stencil);
+        lr.formats_template_colors = first.num_colors;
+        lr.formats_template_color_formats = first.color_formats;
+        lr.formats_template_depth = first.depth_format;
+        lr.formats_template_stencil = first.stencil_format;
+    }
+    // iss END A2 (formats)
+    formats_detail.Stop();
     if (!formats_equal) {
         ResetBindings(false);
         return reject(RejectFormats);
@@ -2028,6 +2874,25 @@ u64 Rasterizer::NativePassLearnKey(u64 engine_key) {
 void Rasterizer::NativePassLearn(u64 key, const GraphicsPipeline* pipeline, const RenderState& render) {
     using namespace NativePasses;
     auto& u = Rejected();
+    // ISS_TECHNIQUE_COST: why a learn failed, with the technique and the shaders (LEARN_FAIL, the
+    // first 300): shape[i] is NativeGbuffer::ShapeOk's check i (0 push, 1 stages, 2 limits,
+    // 3 written, 4 special, 5 vs samplers, 6 fetch; -1 cached), material NativeMaterialLearn's.
+    const auto log_fail = [&](const char* what, int detail) {
+        if (!TechniqueCostEnabled()) return;
+        static u32 logged = 0;
+        if (logged++ >= 300) return;
+        const u64 technique = TechniqueCostCurrent();
+        const u64 vt = technique ? *reinterpret_cast<const u64*>(technique) - IssImageBase() : 0;
+        u64 vs = 0, ps = 0;
+        for (const auto* stage : pipeline->GetStages()) {
+            if (!stage) continue;
+            if (stage->sw_stage == Shader::SwStage::Vertex) vs = stage->pgm_hash;
+            else if (stage->sw_stage == Shader::SwStage::Fragment) ps = stage->pgm_hash;
+        }
+        std::fprintf(stderr, "LEARN_FAIL %s=%d key=0x%llx vtable=0x%llx vs=0x%llx ps=0x%llx\n", what, detail,
+                     (unsigned long long)key, (unsigned long long)vt, (unsigned long long)vs,
+                     (unsigned long long)ps);
+    };
     const auto give_up = [&] {
         ++cp_stats.learn_failed;
         if (++u.attempts[key] >= 4) {
@@ -2035,7 +2900,13 @@ void Rasterizer::NativePassLearn(u64 key, const GraphicsPipeline* pipeline, cons
             u.keys.insert(key);
         }
     };
+    const auto shape_fails_before = NativeGbuffer::ShapeFails();
     if (!NativeGbuffer::ShapeOk(*pipeline)) {
+        int which = -1;
+        const auto& after = NativeGbuffer::ShapeFails();
+        for (u32 i = 0; i < after.size(); ++i)
+            if (after[i] != shape_fails_before[i]) which = int(i);
+        log_fail("shape", which);
         give_up();
         return;
     }
@@ -2055,14 +2926,34 @@ void Rasterizer::NativePassLearn(u64 key, const GraphicsPipeline* pipeline, cons
     NativeMaterialLearn(key, pipeline, render);
     native_material_allow_clip = false;
     if (NativeMaterial::Counters().learned == before) {
+        log_fail("material", 0);
         give_up();
         return;
     }
     ++cp_stats.learned;
+    // ISS_NATIVE_LEARN_LOG=path (diagnosis, 2026-12-05): each learned key with its pipeline and
+    // the state words of its key (the masked words: index=value), to find the words that make
+    // new keys of one pipeline (a key churn would relearn the same draws).
+    static std::FILE* learn_log = [] {
+        const char* path = std::getenv("ISS_NATIVE_LEARN_LOG");
+        std::FILE* f = path && *path ? std::fopen(path, "wb") : nullptr;
+        if (f) std::setvbuf(f, nullptr, _IOFBF, 1 << 20);
+        return f;
+    }();
+    if (learn_log) {
+        static thread_local std::array<u32, 0x400 + 0x80 + 1> words;
+        StateWords(DrawRegs(), words);
+        std::fprintf(learn_log, "%llu %llx %llx", (unsigned long long)Common::Perf::GuestFrameCounter().load(),
+                     (unsigned long long)key, (unsigned long long)reinterpret_cast<uintptr_t>(pipeline));
+        for (u32 w = 0; w < words.size(); ++w)
+            if (MaskHas(native_pass_learn_mask.data(), w)) std::fprintf(learn_log, " %x=%x", w, words[w]);
+        std::fputs("\n", learn_log);
+    }
     auto& learned = LearnedKeys();
     const u64 inherited = InheritedHash(DrawRegs(), native_pass_learn_mask.data());
     if ((key & 0x3F0) == 0x100 && InhDiag().words.size() < 16384)
         InhDiag().words.try_emplace(key, InheritedWords(DrawRegs(), native_pass_learn_mask.data()));
+    ++NativePasses::g_learned_generation; // iss A2 ISS_NATIVE_PASSES_LAYER_REUSE: keys reuse guard
     auto& accepted = learned.inherited[key];
     std::shared_ptr<const Template> now;
     if (template_key)

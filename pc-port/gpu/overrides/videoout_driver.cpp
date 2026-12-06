@@ -17,7 +17,12 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 
 extern std::unique_ptr<Vulkan::Presenter> presenter;
 extern std::unique_ptr<AmdGpu::Liverpool> liverpool;
@@ -26,7 +31,102 @@ namespace Libraries::VideoOut {
 
 namespace {
 std::atomic<u64> next_trace_id{1};
+
+// iss BEGIN phase 3 (2026-12-05) presentation pacing.
+// ISS_FLIP_WAKE=1 (default off): a flip request queued between two vblank ticks is presented at
+// once (once the FPS limit allows), not at the next tick. Without it flips only happen on the
+// 240 Hz tick grid: in the robot runs the frame intervals cluster at 8.3, 12.5 and 16.7 ms
+// (a2/w32 2026-12-05: 4,167 ms phase histogram peaks at 0), so a 10 ms frame is shown for 8.3
+// or 12.5 ms. The guest's vblank count and events keep their rate; only the flips move. The FPS
+// limit's tolerance becomes 0.25 ms instead of half a vblank (else 120 would let ~160 through).
+bool FlipWakeEnabled() {
+    static const bool on = [] {
+        const char* p = std::getenv("ISS_FLIP_WAKE");
+        return p && p[0] == '1';
+    }();
+    return on;
 }
+std::condition_variable g_flip_cv; // waits on VideoOutDriver::mutex, notified at each queued flip
+
+// ISS_PRESENT_PACING_LOG=1 (diagnosis, default off): every 15 s one PRESENT_PACING line on stderr
+// with, per flip, the command processor's PrepareFrame (it includes the wait for a free
+// presentation frame, GetRenderFrame), the time the request sat in the queue (push to Flip) and
+// the Present call (acquire, submit, vkQueuePresentKHR), and for the flip-to-flip gaps over 33 ms
+// which of the three passed 10 ms: the "second cause" of the pacing frames, without ISS_TIMELINE.
+bool PacingLogEnabled() {
+    static const bool on = [] {
+        const char* p = std::getenv("ISS_PRESENT_PACING_LOG");
+        const bool v = p && p[0] == '1';
+        if (v) std::fprintf(stderr, "PRESENT_PACING_LOG on (one line every 15 s)\n");
+        return v;
+    }();
+    return on;
+}
+struct PacingStats {
+    u64 window_start = 0, flips = 0, last_flip_end = 0;
+    u64 prep_ns = 0, prep_max = 0, prep_over5 = 0;
+    u64 queue_ns = 0, queue_max = 0, queue_over5 = 0;
+    u64 present_ns = 0, present_max = 0, present_over10 = 0;
+    u64 gaps_over33 = 0, gap_present10 = 0, gap_queue10 = 0, gap_prep10 = 0, gap_none = 0;
+    u64 early_flips = 0, tick_flips = 0;
+};
+PacingStats g_pacing; // present thread only
+bool g_flip_is_early = false; // present thread only: the flip being made is an ISS_FLIP_WAKE one
+std::array<std::atomic<u64>, 64> g_flip_push_ns{}; // by trace id: when the request was queued
+std::array<std::atomic<u64>, 64> g_flip_prep_ns{}; // by trace id: its PrepareFrame time
+
+void PacingNoteFlip(u64 trace_id, u64 flip_start, u64 present_ns, bool early) {
+    auto& s = g_pacing;
+    const u64 now = Common::Perf::NowNs();
+    if (!s.window_start) s.window_start = now;
+    const u64 push = g_flip_push_ns[trace_id % 64].load(std::memory_order_relaxed);
+    const u64 prep = g_flip_prep_ns[trace_id % 64].load(std::memory_order_relaxed);
+    const u64 queue = push && push <= flip_start ? flip_start - push : 0;
+    ++s.flips;
+    (early ? s.early_flips : s.tick_flips)++;
+    s.prep_ns += prep;
+    s.prep_max = std::max(s.prep_max, prep);
+    s.prep_over5 += prep > 5'000'000;
+    s.queue_ns += queue;
+    s.queue_max = std::max(s.queue_max, queue);
+    s.queue_over5 += queue > 5'000'000;
+    s.present_ns += present_ns;
+    s.present_max = std::max(s.present_max, present_ns);
+    s.present_over10 += present_ns > 10'000'000;
+    if (s.last_flip_end && now - s.last_flip_end > 33'000'000) {
+        ++s.gaps_over33;
+        const bool p10 = present_ns > 10'000'000, q10 = queue > 10'000'000, r10 = prep > 10'000'000;
+        s.gap_present10 += p10;
+        s.gap_queue10 += q10;
+        s.gap_prep10 += r10;
+        s.gap_none += !p10 && !q10 && !r10;
+    }
+    s.last_flip_end = now;
+    if (now - s.window_start >= 15'000'000'000ull) {
+        const double n = double(std::max<u64>(s.flips, 1));
+        std::fprintf(stderr,
+                     "PRESENT_PACING flips=%llu early=%llu tick=%llu prep_avg_ms=%.3f "
+                     "prep_max_ms=%.2f prep_over5=%llu queue_avg_ms=%.3f queue_max_ms=%.2f "
+                     "queue_over5=%llu present_avg_ms=%.3f present_max_ms=%.2f present_over10=%llu "
+                     "gaps_over33=%llu gap_present10=%llu gap_queue10=%llu gap_prep10=%llu "
+                     "gap_other=%llu\n",
+                     (unsigned long long)s.flips, (unsigned long long)s.early_flips,
+                     (unsigned long long)s.tick_flips, double(s.prep_ns) / 1e6 / n,
+                     double(s.prep_max) / 1e6, (unsigned long long)s.prep_over5,
+                     double(s.queue_ns) / 1e6 / n, double(s.queue_max) / 1e6,
+                     (unsigned long long)s.queue_over5, double(s.present_ns) / 1e6 / n,
+                     double(s.present_max) / 1e6, (unsigned long long)s.present_over10,
+                     (unsigned long long)s.gaps_over33, (unsigned long long)s.gap_present10,
+                     (unsigned long long)s.gap_queue10, (unsigned long long)s.gap_prep10,
+                     (unsigned long long)s.gap_none);
+        const u64 keep = s.last_flip_end;
+        s = PacingStats{};
+        s.window_start = now;
+        s.last_flip_end = keep;
+    }
+}
+// iss END phase 3 presentation pacing
+} // namespace
 
 constexpr static bool Is32BppPixelFormat(PixelFormat format) {
     switch (format) {
@@ -259,7 +359,12 @@ void VideoOutDriver::Flip(const Request& req, u64 vblank_count) {
     presenter->SetHDR(req.port->is_hdr);
 
     // Present the frame.
+    const u64 pacing_start = PacingLogEnabled() ? Common::Perf::NowNs() : 0; // iss phase 3
     presenter->Present(req.frame);
+    if (pacing_start) [[unlikely]] {
+        PacingNoteFlip(req.trace_id, pacing_start, Common::Perf::NowNs() - pacing_start,
+                       g_flip_is_early);
+    }
     if (iss::timeline::enabled) {
         iss::timeline::Emit("vo_present_return", req.trace_id, vblank_count,
                             frame_address, frame_ready_tick,
@@ -376,6 +481,7 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
 void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop,
                                         u64 trace_id) {
     const u64 prepare_start = iss::timeline::enabled ? Common::Perf::NowNs() : 0;
+    const u64 pacing_prep_start = PacingLogEnabled() ? Common::Perf::NowNs() : 0; // iss phase 3
     if (iss::timeline::enabled) {
         iss::timeline::Emit("vo_prepare_begin", trace_id, 0,
                             static_cast<u64>(static_cast<s64>(index)),
@@ -397,6 +503,11 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
                             static_cast<u64>(static_cast<s64>(index)),
                             Common::Perf::NowNs() - prepare_start);
     }
+    if (pacing_prep_start) [[unlikely]] { // iss phase 3 ISS_PRESENT_PACING_LOG
+        const u64 pushed = Common::Perf::NowNs();
+        g_flip_prep_ns[trace_id % 64].store(pushed - pacing_prep_start, std::memory_order_relaxed);
+        g_flip_push_ns[trace_id % 64].store(pushed, std::memory_order_relaxed);
+    }
 
     {
         std::scoped_lock lock{mutex};
@@ -413,6 +524,9 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
                                 requests.size(), reinterpret_cast<u64>(frame),
                                 frame->ready_tick, static_cast<u64>(frame->id));
         }
+    }
+    if (FlipWakeEnabled()) { // iss phase 3 ISS_FLIP_WAKE: the present thread may take it now
+        g_flip_cv.notify_one();
     }
 }
 
@@ -460,14 +574,29 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
     // waits for its queued flip, which paces the game itself.
     const u32 frame_limit = EmulatorSettings.GetFrameLimit();
     const auto min_flip_interval =
-        frame_limit ? std::chrono::nanoseconds(1000000000 / frame_limit) - vblank_period / 2
+        frame_limit ? std::chrono::nanoseconds(1000000000 / frame_limit) -
+                          std::chrono::nanoseconds(vblank_period / 2)
+                    : std::chrono::nanoseconds(0);
+    // iss phase 3 ISS_FLIP_WAKE: flips off the tick grid need a tolerance of their own (0.25 ms):
+    // half a vblank would let ~160 FPS through a 120 limit. Used only while the wake is active
+    // (guest flip rate 0); a flip rate of 1+ keeps the tick grid and its tolerance.
+    const bool flip_wake = FlipWakeEnabled();
+    const auto wake_flip_interval =
+        frame_limit ? std::chrono::nanoseconds(1000000000 / frame_limit) -
+                          std::chrono::nanoseconds(250'000)
                     : std::chrono::nanoseconds(0);
     if (frame_limit) std::fprintf(stderr, "VIDEOOUT fps_limit=%u\n", frame_limit);
+    if (flip_wake) {
+        std::fprintf(stderr, "FLIP_WAKE on vblank_hz=%u fps_limit=%u min_interval_us=%lld\n",
+                     u32(EmulatorSettings.GetVblankFrequency()), frame_limit,
+                     (long long)(wake_flip_interval.count() / 1000));
+    }
     auto last_flip = std::chrono::steady_clock::time_point{};
     s32 seen_flip_rate = -1;
     bool was_paused = false;
     while (!token.stop_requested()) {
         timer.Start();
+        const auto tick_start = std::chrono::steady_clock::now(); // iss phase 3 ISS_FLIP_WAKE
         if (main_port.flip_rate != seen_flip_rate) {
             seen_flip_rate = main_port.flip_rate;
             std::fprintf(stderr, "VIDEOOUT flip_rate=%d (guest) forced=%d\n", seen_flip_rate,
@@ -491,8 +620,10 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         auto& vblank_status = main_port.vblank_status;
         const u64 vblank_count = vblank_status.count;
         u64 presented_trace_id{};
+        const auto tick_flip_interval = // iss phase 3 ISS_FLIP_WAKE
+            flip_wake && flip_rate == 0 ? wake_flip_interval : min_flip_interval;
         const bool limit_ok =
-            frame_limit == 0 || std::chrono::steady_clock::now() - last_flip >= min_flip_interval;
+            frame_limit == 0 || std::chrono::steady_clock::now() - last_flip >= tick_flip_interval;
         if (vblank_status.count % (flip_rate + 1) == 0 && limit_ok) {
             u64 queue_depth{};
             const auto request = receive_request(vblank_count, flip_rate,
@@ -546,6 +677,52 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                                 static_cast<u64>(main_port.flip_rate),
                                 vblank_event_count);
         }
+
+        // iss BEGIN phase 3 ISS_FLIP_WAKE: until this vblank period ends, a request is presented
+        // as soon as it is queued and the FPS limit allows (only at the guest's every-vblank
+        // rate: a flip rate of 1+ keeps the tick grid). The wait ends 1 ms before the period so
+        // the timer's precise sleep still places the next tick; a late wake is paid back by it.
+        if (flip_wake && flip_rate == 0 && main_port.is_open) {
+            const auto wake_end = tick_start + vblank_period - std::chrono::milliseconds{1};
+            while (!token.stop_requested()) {
+                {
+                    std::unique_lock lk{mutex};
+                    if (!g_flip_cv.wait_until(lk, wake_end, [this] { return !requests.empty(); })) {
+                        break; // nothing queued in this period
+                    }
+                }
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= wake_end) {
+                    break; // a request already queued: the predicate passes past the deadline
+                }
+                if (frame_limit && now - last_flip < wake_flip_interval) {
+                    const auto ready_at = last_flip + wake_flip_interval;
+                    if (ready_at >= wake_end) {
+                        break; // the next tick takes it
+                    }
+                    Common::AccurateSleep(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(ready_at - now),
+                        nullptr, false);
+                    continue;
+                }
+                u64 queue_depth{};
+                const u64 count_now = main_port.vblank_status.count;
+                const auto request = receive_request(count_now, flip_rate, queue_depth);
+                if (!request) {
+                    break;
+                }
+                last_flip = std::chrono::steady_clock::now();
+                g_flip_is_early = true;
+                Flip(request, count_now);
+                g_flip_is_early = false;
+                FRAME_END;
+                static u64 early_flips = 0;
+                if (const u64 n = ++early_flips; (n & (n - 1)) == 0) {
+                    std::fprintf(stderr, "FLIP_WAKE early_flips=%llu\n", (unsigned long long)n);
+                }
+            }
+        }
+        // iss END phase 3 ISS_FLIP_WAKE
 
         timer.End();
     }

@@ -251,6 +251,8 @@ struct Tables {
     std::unordered_map<u64, std::shared_ptr<const Template>> templates;
     std::unordered_map<u64, std::shared_ptr<const DynamicState>> dynamics; ///< by state bytes
     std::atomic<u32> clock{}; ///< advanced by every learn
+    /// ISS_NATIVE_MATERIALS_DRIP: evicted templates freed a few per millisecond (DropSome).
+    std::vector<std::shared_ptr<const Template>> dying;
 };
 // The dynamic state values (the bind cache, last, left out).
 constexpr size_t DynamicBytes = offsetof(DynamicState, binds);
@@ -279,6 +281,36 @@ static size_t MaxTemplates() {
         return value >= 1024 ? value : size_t(1) << 20;
     }();
     return max;
+}
+// ISS_NATIVE_MATERIALS_DRIP=1 (default 0; ported from HayatoG/iss_pc native_material_rasterizer.inl,
+// their 2026-11-14 cap work, iss_pc#837): evicted templates are not handed to a thread of their own
+// (DestroyInBackground) but kept in Tables::dying and freed by the command processor at most 4 per
+// millisecond, a few at each learn. Their measurement: a freeing thread of its own held the process
+// heap ~40 s against the command processor relearning (3 fps); freeing all at once stalled ~400 ms.
+// Our own note above (40-100x slower command processor after every drop, cause unknown) may be the
+// same heap contention. Their RAM measurement: ~11 KB per template (not ~2 KB), ~500 learned a second
+// while moving; pair with a lower ISS_NATIVE_MATERIALS_MAX (theirs: 65536) to test.
+static bool MaterialsDrip() {
+    static const bool on = [] {
+        const char* p = std::getenv("ISS_NATIVE_MATERIALS_DRIP");
+        const bool value = p && p[0] == '1';
+        if (value) std::fprintf(stderr, "NATIVE_MATERIALS_DRIP on: evicted templates freed 4/ms on the command processor\n");
+        return value;
+    }();
+    return on;
+}
+static void DropSome(Tables& tables) {
+    if (tables.dying.empty()) return;
+    static u64 window_ms = 0;
+    static u32 used = 0;
+    const u64 now = u64(std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count());
+    if (now != window_ms) {
+        window_ms = now;
+        used = 0;
+    }
+    for (; used < 4 && !tables.dying.empty(); ++used) tables.dying.pop_back();
 }
 static void EvictTemplates(Tables& tables) {
     const auto start = std::chrono::steady_clock::now();
@@ -312,7 +344,14 @@ static void EvictTemplates(Tables& tables) {
         }
     }
     const size_t count = dropped.size();
-    iss::DestroyInBackground(dropped);
+    if (MaterialsDrip()) {
+        // (ported from HayatoG/iss_pc) freed a few at a time by DropSome, not by a thread.
+        tables.dying.insert(tables.dying.end(), std::make_move_iterator(dropped.begin()),
+                            std::make_move_iterator(dropped.end()));
+        dropped.clear();
+    } else {
+        iss::DestroyInBackground(dropped);
+    }
     std::fprintf(stderr, "NATIVE_MATERIALS_EVICT dropped=%zu kept=%zu max_age=%u cutoff=%u ms=%.2f\n",
                  count, tables.templates.size(), max_age, cutoff,
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
@@ -616,6 +655,13 @@ void Rasterizer::NativeMaterialLearn(u64 state_key, const GraphicsPipeline* pipe
     t->key = Mix(state_key, MaterialHash(*shape));
     {
         std::unique_lock lock{tables.mutex};
+        if (MaterialsDrip()) {
+            // (ported from HayatoG/iss_pc) over the cap while the last eviction is still being
+            // freed: two more per learn, so the dying list empties faster than the table grows.
+            if (tables.templates.size() + tables.dying.size() >= MaxTemplates())
+                for (int k = 0; k < 2 && !tables.dying.empty(); ++k) tables.dying.pop_back();
+            DropSome(tables);
+        }
         if (tables.templates.size() >= MaxTemplates()) EvictTemplates(tables);
         t->last_used.store(tables.clock.fetch_add(1, std::memory_order_relaxed) + 1,
                            std::memory_order_relaxed);

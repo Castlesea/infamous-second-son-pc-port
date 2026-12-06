@@ -32,6 +32,32 @@ static bool TieredGraphicsEnabled() {
     return enabled;
 }
 
+// Player options (issues #79, #81; launcher "Blur effects"): ISS_DOF=0 turns the depth of field
+// off, ISS_MOTION_BLUR=0 the motion blur. Unset or any other value: on, the game's own look.
+// Both effects end in a full screen composite that blends a blurred copy of the scene over it,
+// with the effect's strength in the shader's alpha (CFxCompositeDoF, CFxMotionBlurComposite):
+//   fs_f47f183e: depth of field (distance blur) composite, the half-res blur weighted by depth;
+//   fs_5acb9dad: motion blur composite, the blurred image weighted by the velocity.
+// Off, their pipelines blend nothing (source x 0 + destination x 1): the scene stays as it was,
+// on every path that draws with the pipeline (command processor, fast draw, native passes). The
+// downsample and blur passes before them still run (left alone: the blur shader may serve other
+// effects too).
+static constexpr u64 DofCompositePsHash = 0xf47f183e;
+static constexpr u64 MotionBlurCompositePsHash = 0x5acb9dad;
+
+static bool EffectOff(const char* name) {
+    const char* value = std::getenv(name);
+    return value && value[0] == '0';
+}
+
+static const char* NeutralizedEffect(u64 ps_hash) {
+    static const bool dof_off = EffectOff("ISS_DOF");
+    static const bool motion_blur_off = EffectOff("ISS_MOTION_BLUR");
+    if (dof_off && ps_hash == DofCompositePsHash) return "dof";
+    if (motion_blur_off && ps_hash == MotionBlurCompositePsHash) return "motion_blur";
+    return nullptr;
+}
+
 // Statistics: milliseconds of the fast variants (the command processor waits for them) and of
 // the optimized ones (compiler workers).
 static std::atomic<u64> g_tier_fast_ns{}, g_tier_fast_count{}, g_tier_opt_ns{}, g_tier_opt_count{};
@@ -143,6 +169,7 @@ GraphicsPipeline::GraphicsPipeline(
     // ISS_TIERED_GRAPHICS with deferred compiles (ISS_LAZY_PIPELINES): the compiler worker (or the
     // recording thread that needs it) builds the fast variant, the optimized one is queued behind
     // every pending compile (PipelineCache: compiler->SubmitLow).
+    preloaded = preloading;
     tiered = !preloading && TieredGraphicsEnabled();
     if (tiered && !defer_compile) {
         CompileVariant(true);
@@ -465,9 +492,39 @@ void GraphicsPipeline::CompileVariant(bool fast) {
         }
     }
 
+    // ISS_DOF=0 / ISS_MOTION_BLUR=0: the effect's composite blends nothing (see NeutralizedEffect).
+    const auto* fragment_info = infos[u32(Shader::SwStage::Fragment)];
+    const char* neutralized = fragment_info ? NeutralizedEffect(fragment_info->pgm_hash) : nullptr;
+    if (neutralized) {
+        for (u32 i = 0; i < key.num_color_attachments; i++) {
+            auto& a = attachments[i];
+            // The state the game asked for, once per pipeline variant (the first runs tell it).
+            static std::atomic<u32> logged{0};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 64) {
+                std::fprintf(stderr,
+                             "EFFECT_OFF %s ps=0x%llx rt=%u/%u blend=%d src=%s dst=%s op=%s "
+                             "src_a=%s dst_a=%s fast=%d\n",
+                             neutralized, (unsigned long long)fragment_info->pgm_hash, i,
+                             u32(key.num_color_attachments), int(a.blendEnable),
+                             vk::to_string(a.srcColorBlendFactor).c_str(),
+                             vk::to_string(a.dstColorBlendFactor).c_str(),
+                             vk::to_string(a.colorBlendOp).c_str(),
+                             vk::to_string(a.srcAlphaBlendFactor).c_str(),
+                             vk::to_string(a.dstAlphaBlendFactor).c_str(), int(fast));
+            }
+            a.blendEnable = true;
+            a.srcColorBlendFactor = vk::BlendFactor::eZero;
+            a.dstColorBlendFactor = vk::BlendFactor::eOne;
+            a.colorBlendOp = vk::BlendOp::eAdd;
+            a.srcAlphaBlendFactor = vk::BlendFactor::eZero;
+            a.dstAlphaBlendFactor = vk::BlendFactor::eOne;
+            a.alphaBlendOp = vk::BlendOp::eAdd;
+        }
+    }
+
     const vk::PipelineColorBlendStateCreateInfo color_blending = {
-        .logicOpEnable =
-            instance.IsLogicOpSupported() && key.logic_op != AmdGpu::ColorControl::LogicOp::Copy,
+        .logicOpEnable = !neutralized && instance.IsLogicOpSupported() &&
+                         key.logic_op != AmdGpu::ColorControl::LogicOp::Copy,
         .logicOp = LiverpoolToVK::LogicOp(key.logic_op),
         .attachmentCount = key.num_color_attachments,
         .pAttachments = attachments.data(),
@@ -533,6 +590,22 @@ void GraphicsPipeline::CompileVariant(bool fast) {
             build.reset();
             return;
         }
+    }
+    if (pipeline_result != vk::Result::eSuccess && preloaded) {
+        // A stored entry the driver refuses: left out (Failed) instead of closing the game.
+        static std::atomic<u32> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 64) {
+            std::fprintf(stderr,
+                         "PRELOAD_PIPELINE_FAILED result=%s stages=%llx,%llx,%llx,%llx,%llx,%llx\n",
+                         vk::to_string(pipeline_result).c_str(),
+                         (unsigned long long)key.stage_hashes[0], (unsigned long long)key.stage_hashes[1],
+                         (unsigned long long)key.stage_hashes[2], (unsigned long long)key.stage_hashes[3],
+                         (unsigned long long)key.stage_hashes[4], (unsigned long long)key.stage_hashes[5]);
+            std::fflush(stderr);
+        }
+        build.reset();
+        failed.store(true, std::memory_order_release);
+        return;
     }
     ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create graphics pipeline: {}",
                vk::to_string(pipeline_result));

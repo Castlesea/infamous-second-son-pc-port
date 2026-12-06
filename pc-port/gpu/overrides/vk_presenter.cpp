@@ -28,6 +28,8 @@
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/texture_cache/image.h"
 #include "iss_dlss_upscale.h"
+#include "cp_path_cycles.h"
+#include "native_passes.h"
 
 #include <algorithm>
 #include <array>
@@ -51,6 +53,60 @@
 #include <imgui.h>
 #include <stb_image_write.h>
 #include <vk_mem_alloc.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+
+// The gameplay clock (2026-11-26, for the test runs): the game is "in play" once 30 flips in a
+// row draw 1500 draws or more (the title, loading and menu screens draw far fewer). The pad robot
+// (src/pad.c, ISS_PAD_SCRIPT_AFTER_GAMEPLAY) starts from it instead of a fixed process time, and
+// ISS_STOP_AFTER_GAMEPLAY_S=N ends the session N s after it (as ISS_STOP_FILE does).
+namespace iss::gameplay_clock {
+inline std::atomic<unsigned long long> started_ms{0};
+inline void OnFlip(float draws) {
+    static u32 streak = 0;
+    if (started_ms.load(std::memory_order_relaxed) != 0) {
+        static const long long stop_after = [] {
+            const char* p = std::getenv("ISS_STOP_AFTER_GAMEPLAY_S");
+            return p && *p ? std::atoll(p) : 0LL;
+        }();
+        static bool stop_written = false;
+        if (stop_after > 0 && !stop_written) {
+            const auto now = (unsigned long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch()).count();
+            if (now - started_ms.load(std::memory_order_relaxed) >= (unsigned long long)stop_after * 1000) {
+                stop_written = true;
+                if (const char* stop = std::getenv("ISS_STOP_FILE"); stop && *stop) {
+                    if (std::FILE* f = std::fopen(stop, "wb")) {
+                        std::fputs("gameplay time reached", f);
+                        std::fclose(f);
+                    }
+                }
+                std::fprintf(stderr, "GAMEPLAY_CLOCK stop after %lld s\n", stop_after);
+            }
+        }
+        return;
+    }
+    streak = draws >= 1500.0f ? streak + 1 : 0;
+    if (streak >= 30) {
+        const auto now = (unsigned long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch()).count();
+        started_ms.store(now, std::memory_order_relaxed);
+        std::fprintf(stderr, "GAMEPLAY_CLOCK started\n");
+    }
+}
+} // namespace iss::gameplay_clock
+
+/// Milliseconds since the game came into play (0 before), for the pad robot (src/gpu.c).
+extern "C" __declspec(dllexport) unsigned long long iss_gpu_gameplay_ms() {
+    const unsigned long long start = iss::gameplay_clock::started_ms.load(std::memory_order_relaxed);
+    if (start == 0) return 0;
+    const auto now = (unsigned long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now().time_since_epoch()).count();
+    return now > start ? now - start : 1;
+}
 
 namespace Vulkan {
 
@@ -1211,6 +1267,9 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         }
         DebugState.IncFlipFrameNum();
         Common::Perf::OnFlip(DebugState.GetDrawCallsAvg(), DebugState.GetDispatchesAvg());
+        iss::cp_path::OnFlip();
+        iss::native_passes::OnFlipCsv();
+        iss::gameplay_clock::OnFlip(DebugState.GetDrawCallsAvg());
         // ISS_FRAME_TS=path (diagnosis): the clock of each frames.csv row (Perf::NowNs, the
         // profilers' clock), to put a slow frame next to the samples taken during it.
         static std::FILE* frame_ts = [] {

@@ -1551,7 +1551,8 @@ DrawCycles g_draw_cycles;
 // run in order (a burst of new pipelines compiles in parallel instead of one after another).
 static std::atomic<u64> g_lazy_binds{}, g_lazy_wait_ns{}, g_lazy_steals{};
 extern "C" void IssPreciseSleepUs(unsigned us); // bridge.cpp
-static void WaitPipelineReady(const Pipeline* pipeline, PipelineCache* cache = nullptr) {
+static void WaitPipelineReady(const Pipeline* pipeline, PipelineCache* cache = nullptr,
+                              bool compute = false, bool on_cp = false) {
     if (pipeline->IsReady()) {
         return;
     }
@@ -1574,9 +1575,54 @@ static void WaitPipelineReady(const Pipeline* pipeline, PipelineCache* cache = n
     const u64 waited = g_lazy_wait_ns.fetch_add(Common::Perf::NowNs() - start) +
                        (Common::Perf::NowNs() - start);
     (void)waited;
+    // ISS_PIPELINE_WAIT_LOG=1 (diagnosis, 2026-12-05): each wait over 1 ms for a compiling
+    // pipeline (the "compile" slow frames: the command processor waits for the recording thread).
+    static const bool wait_log = [] {
+        const char* v = std::getenv("ISS_PIPELINE_WAIT_LOG");
+        return v && v[0] == '1';
+    }();
+    if (wait_log) {
+        const u64 ns = Common::Perf::NowNs() - start;
+        if (ns > 1'000'000) {
+            u64 hashes[4]{};
+            u32 n = 0;
+            for (const auto* stage : pipeline->GetStages())
+                if (stage && n < 4) hashes[n++] = stage->pgm_hash;
+            std::fprintf(stderr, "PIPELINE_WAIT ms=%.2f kind=%s thread=%s frame=%llu stages=%llx,%llx,%llx,%llx\n",
+                         double(ns) / 1e6, compute ? "compute" : "graphics", on_cp ? "cp" : "recorder",
+                         (unsigned long long)Common::Perf::GuestFrameCounter().load(std::memory_order_relaxed),
+                         (unsigned long long)hashes[0], (unsigned long long)hashes[1],
+                         (unsigned long long)hashes[2], (unsigned long long)hashes[3]);
+        }
+    }
 }
 
-void Rasterizer::BindGraphicsPipeline(const GraphicsPipeline* pipeline) {
+extern "C" char __ImageBase; // the DLL's image base (linker symbol)
+__declspec(noinline) void Rasterizer::BindGraphicsPipeline(const GraphicsPipeline* pipeline) {
+    // ISS_UNREADY_BIND_LOG=1 (diagnosis, 2026-12-05): who binds a graphics pipeline that is still
+    // compiling (the recording thread then waits for it: the "compile" slow frames, even with
+    // ISS_ASYNC_SKIP_DRAWS). rva = the caller's return address in iss-gpu.dll (iss-gpu.map).
+    static const bool unready_log = [] {
+        const char* v = std::getenv("ISS_UNREADY_BIND_LOG");
+        return v && v[0] == '1';
+    }();
+    if (unready_log && !pipeline->IsReady()) {
+        static std::atomic<u32> logged{};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 2000) {
+            const u64 rva = reinterpret_cast<u64>(_ReturnAddress()) - reinterpret_cast<u64>(&__ImageBase);
+            u64 hashes[2]{};
+            for (const auto* stage : pipeline->GetStages()) {
+                if (!stage) continue;
+                if (stage->sw_stage == Shader::SwStage::Vertex) hashes[0] = stage->pgm_hash;
+                else if (stage->sw_stage == Shader::SwStage::Fragment) hashes[1] = stage->pgm_hash;
+            }
+            std::fprintf(stderr, "UNREADY_BIND rva=0x%llx frame=%llu verts=%u inst=%u vs=%llx ps=%llx\n",
+                         (unsigned long long)rva,
+                         (unsigned long long)Common::Perf::GuestFrameCounter().load(std::memory_order_relaxed),
+                         DrawRegs().num_indices, DrawRegs().num_instances.NumInstances(),
+                         (unsigned long long)hashes[0], (unsigned long long)hashes[1]);
+        }
+    }
     BindPipelineLazy(scheduler, vk::PipelineBindPoint::eGraphics, pipeline);
 }
 
@@ -1595,7 +1641,7 @@ void Rasterizer::BindPipelineLazy(Scheduler& on, vk::PipelineBindPoint bind_poin
     }
     if (on.DirectCommandBuffer()) {
         // Recording on this thread: the pipeline is needed now.
-        WaitPipelineReady(pipeline, &pipeline_cache);
+        WaitPipelineReady(pipeline, &pipeline_cache, bind_point == vk::PipelineBindPoint::eCompute, true);
         cmdbuf.bindPipeline(bind_point, pipeline->Handle());
         return;
     }
@@ -1604,14 +1650,40 @@ void Rasterizer::BindPipelineLazy(Scheduler& on, vk::PipelineBindPoint bind_poin
     binds.pipelines[bind_point == vk::PipelineBindPoint::eCompute ? 1 : 0] = vk::Pipeline{};
     ++binds.epoch;
     on.Stream().Record([pipeline, bind_point, cache = &pipeline_cache](vk::CommandBuffer c) {
-        WaitPipelineReady(pipeline, cache);
+        WaitPipelineReady(pipeline, cache, bind_point == vk::PipelineBindPoint::eCompute, false);
         c.bindPipeline(bind_point, pipeline->Handle());
     });
 }
 
+// ISS_TECHNIQUE_COST (technique_cost.inl): the command processor's time by engine technique.
+bool TechniqueCostEnabled();
+u64 TechniqueCostCurrent();
+void TechniqueCostAdd(u64 technique, u64 cycles, u32 draws, bool native, const AmdGpu::Regs* regs);
+// Why draws of a technique were left to the command processor: reason 0..15 the recorder's misses
+// (native_passes_rasterizer.inl Miss, 11 = class left), 16 + Reject a segment the command
+// processor refused.
+void TechniqueReasonAdd(u64 technique, u32 reason, u32 draws);
+struct TechniqueCostScope {
+    u64 technique{}, start{};
+    u32 draws{};
+    bool native{}, on{};
+    const AmdGpu::Regs* regs{}; ///< ISS_TECHNIQUE_ORDER: the targets, read when the scope ends
+    TechniqueCostScope(u64 technique_, u32 draws_, bool native_, const AmdGpu::Regs* regs_)
+        : technique{technique_}, draws{draws_}, native{native_}, on{TechniqueCostEnabled()},
+          regs{regs_} {
+        if (on) start = __rdtsc();
+    }
+    ~TechniqueCostScope() {
+        if (on) TechniqueCostAdd(technique, __rdtsc() - start, draws, native, regs);
+    }
+};
+
 std::size_t Rasterizer::Draw(bool is_indexed, u32 index_offset,
                              std::span<const u32> following_commands, std::size_t native_packet_budget) {
+    const TechniqueCostScope technique_cost{TechniqueCostEnabled() ? TechniqueCostCurrent() : 0, 1, false,
+                                            &DrawRegs()};
     const iss::cp_path::Scope cp_path_scope{iss::cp_path::Draw};
+    iss::cp_path::Switch(iss::cp_path::DrawPrologue);
     ObserveNativeVisualDraw();
     if (g_draw_cycles.enabled) g_draw_cycles.Mark(13);
     const bool pipelined=UseDrawPipe() && FilterDrawPasses();
@@ -1649,6 +1721,7 @@ std::size_t Rasterizer::Draw(bool is_indexed, u32 index_offset,
                 return consumed;
         }
     }
+    iss::cp_path::Switch(iss::cp_path::DrawFast);
     if (!native_off && !pipelined && FastDrawEnabled()) {
         const u64 t0 = g_draw_cycles.enabled ? __rdtsc() : 0;
         const u64 rebinds = fast_draw_stats.rebinds;
@@ -1675,7 +1748,9 @@ std::size_t Rasterizer::Draw(bool is_indexed, u32 index_offset,
             return 0;
         }
     }
+    iss::cp_path::Switch(iss::cp_path::DrawItem);
     if (!native_off && !pipelined && TryNativeItemDraw(is_indexed, index_offset)) return 0;
+    iss::cp_path::Switch(iss::cp_path::DrawLookup);
     if (!pipelined && Common::Perf::GetTuning().bind_prefetch.load(std::memory_order_relaxed)) {
         // Read while the pipeline is looked up: the bindings find their memo entries cached.
         PrefetchDrawLookups(is_indexed, index_offset);
@@ -1684,6 +1759,7 @@ std::size_t Rasterizer::Draw(bool is_indexed, u32 index_offset,
     const GraphicsPipeline* pipeline =
         fast_lookup_set ? fast_lookup : LookupNativeGraphicsPipeline();
     fast_lookup_set = false;
+    iss::cp_path::Switch(iss::cp_path::Draw);
     if (g_draw_cycles.enabled) g_draw_cycles.Mark(1);
     if (!pipeline) {
         return 0;
@@ -4260,6 +4336,7 @@ u32 g_num_traced_writers = 0;
 
 #include "stage_bind_memo.inl"
 #include "fast_draw.inl"
+#include "technique_cost.inl"
 #include "native_items.inl"
 #include "native_visual_probe.inl"
 #include "native_depth_run.inl"
@@ -4490,6 +4567,21 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                     LOG_ERROR(Render, "Clamped size from {} to {} for stage {:#x}",
                               vsharp.GetSize(), size, stage.pgm_hash);
                 }
+                if (size >= (256ULL << 20)) [[unlikely]] {
+                    // Bindings of 256 MB or more (2026-11-25): one made the loading spikes, a
+                    // texel buffer over the 2.6 GB texture heap synchronized whole (1.4 s).
+                    static std::atomic<u32> logged{0};
+                    if (logged.fetch_add(1, std::memory_order_relaxed) < 48) {
+                        std::fprintf(stderr,
+                                     "HUGE_BINDING stage=%llx hw=%u base=%llx size=%llu vsharp_size=%llu "
+                                     "stride=%u records=%u formatted=%d written=%d dfmt=%u\n",
+                                     (unsigned long long)stage.pgm_hash, u32(stage.hw_stage),
+                                     (unsigned long long)vsharp.base_address, (unsigned long long)size,
+                                     (unsigned long long)vsharp.GetSize(), u32(vsharp.GetStride()),
+                                     u32(vsharp.num_records), int(desc.is_formatted), int(desc.is_written),
+                                     u32(vsharp.GetDataFmt()));
+                    }
+                }
                 // Correlate the game's 48-byte feedback descriptor with the
                 // EBOOT call-site observation. This is passive: recycled guest
                 // addresses and untracked aliases still require generic GPU
@@ -4545,6 +4637,13 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                 bool known_unwritten = false;
                 const bool reuse_check = Common::Perf::GetTuning().reuse_buffer_checks.load(std::memory_order_relaxed);
                 const auto [buffer, offset] = [&] {
+                    // ISS_TABLE_LEAN (ported from HayatoG/iss_pc 98f295b3): full-size
+                    // descriptor, prefix-only residency (buffer_cache.h).
+                    if (!explicit_qid1 && VideoCore::IsLeanHugeRead(size, desc.is_written)) {
+                        const auto lean = buffer_cache.ObtainLeanHugeRead(vsharp.base_address, size,
+                                                                          desc.is_formatted);
+                        if (lean.first) return lean;
+                    }
                     if (!explicit_qid1) {
                         return buffer_cache.ObtainBuffer(
                             vsharp.base_address, size, desc.is_written, desc.is_formatted,
@@ -6458,6 +6557,9 @@ bool Rasterizer::IsGpuCommandProcessorThreadId(u32 thread_id) {
 
 } // namespace Vulkan
 
+void IssEngineTechniqueReset() {
+    Vulkan::EngineTechniqueReset();
+}
 void IssEngineMarker(const u32* payload) {
     Vulkan::EngineMarker(payload);
 }

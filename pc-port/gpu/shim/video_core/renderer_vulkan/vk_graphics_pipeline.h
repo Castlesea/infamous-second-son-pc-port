@@ -125,6 +125,14 @@ public:
                          VertexInputs<AmdGpu::Buffer>& guest_buffers, u32 step_rate_0,
                          u32 step_rate_1) const;
 
+    /// A preloaded pipeline (a library or cache entry) the driver refused to create (2026-11-25:
+    /// one entry of library-v4 failed with ErrorInitializationFailed and the assertion closed the
+    /// game at its start): it is never ready, and PipelineCache::GetGraphicsPipeline makes the
+    /// pipeline again from the draw's own state instead of the stored one.
+    [[nodiscard]] bool Failed() const noexcept {
+        return failed.load(std::memory_order_acquire);
+    }
+
 private:
     void BuildDescSetLayout(bool preloading);
     void CompileVariant(bool fast);
@@ -143,6 +151,8 @@ private:
     std::unique_ptr<BuildData> build;
     vk::UniquePipeline optimized_pipeline;
     bool tiered{};
+    bool preloaded{};
+    std::atomic<bool> failed{false};
     /// Deferred tiered compiles: the fast and the optimized variants never run at once.
     std::mutex tier_mutex;
 };

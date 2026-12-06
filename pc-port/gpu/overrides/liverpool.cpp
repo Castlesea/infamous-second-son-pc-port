@@ -174,6 +174,7 @@ static void CommitGbufferDraw(AmdGpu::Regs& regs, const iss::native_gbuffer::Bat
 
 void IssPinCommandProcessor(); // bridge.cpp, ISS_CP_CPU
 void IssEngineMarker(const u32* payload); // vk_rasterizer.cpp, ISS_ENGINE_MARKERS
+void IssEngineTechniqueReset();            // vk_rasterizer.cpp, ISS_TECHNIQUE_COST
 bool IssPassCostEnabled();                 // vk_rasterizer.cpp, ISS_PASS_COST
 void IssPassCostTick(u32 packet_class);
 extern u64 g_iss_dcb_lo, g_iss_dcb_hi;    // buffer_cache.cpp, ISS_OBTAIN_CENSUS
@@ -1789,6 +1790,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
     const u64 segment_hi = segment_lo + dcb.size_bytes();
     g_iss_dcb_lo = segment_lo;
     g_iss_dcb_hi = segment_hi;
+    IssEngineTechniqueReset(); // ISS_TECHNIQUE_COST: no hooked call spans command buffers
     iss::timeline::Emit("cp_gfx_begin",reinterpret_cast<u64>(this),thread_context.token.sequence,
         thread_context.token.qid,thread_context.token.generation,
         reinterpret_cast<u64>(dcb.data()),dcb.size_bytes());
@@ -2076,10 +2078,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         }
                         else if (kind != 4) native_item_match = {};
                     }
-                    if (kind != 5) {
-                        hybrid_profile.Marker(&nop->data_block[0]);
-                        IssEngineMarker(&nop->data_block[0]);
-                    }
+                    if (kind != 5) hybrid_profile.Marker(&nop->data_block[0]);
+                    // Kind 5 (end of a hooked call) only clears ISS_TECHNIQUE_COST's technique.
+                    IssEngineMarker(&nop->data_block[0]);
                     break;
                 }
 

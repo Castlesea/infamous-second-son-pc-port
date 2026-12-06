@@ -36,6 +36,9 @@ using u64 = std::uint64_t;
 
 bool Enabled();
 int Install(u64 image_base);
+/// ISS_NATIVE_FRAMES=path (diagnosis): one CSV row per game flip (the rows of frames.csv) with
+/// the deltas of the segment counters. Called by vk_presenter.cpp at each game flip.
+void OnFlipCsv();
 
 /// Compute: consecutive DISPATCH_DIRECT packets of a graphics command buffer with only compute
 /// register writes between them, recorded into a secondary outside rendering (its first packet
@@ -49,6 +52,8 @@ struct Segment {
     u32 generation{};
     u32 token{}; ///< the lane's tag, with the generation in the first draw's trailing NOP
     const u32* first_draw{}; ///< the key: the DRAW_INDEX_2 packet of its first draw
+    /// ISS_TECHNIQUE_COST: the engine technique of its first draw (the marker before it).
+    u64 technique{};
     const u32* end{};        ///< after its last draw's packets
     std::vector<const u32*> draw_packets;
     /// Every register the segment wrote up to its last draw (absolute word, last value).
@@ -86,6 +91,9 @@ struct Segment {
 // Rasterizer callbacks (engine threads). The lane's registers are an AmdGpu::Regs the
 // rasterizer allocated (regs: its object, words: its reg_array).
 enum DrawResult : u32 { Recorded, NoRecord, NeedLearn, NewSegment };
+/// ISS_TECHNIQUE_COST: the engine technique of the draw a lane is recording (its marker), for the
+/// recorder's reasons by technique (technique_cost.inl).
+extern thread_local u64 lane_technique;
 struct DrawArgs {
     u32 index_count{}, initiator{};
     u64 index_address{};

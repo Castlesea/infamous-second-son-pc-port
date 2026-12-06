@@ -142,11 +142,8 @@ pré-carga paralela. O modo que pula draws durante compilação continua desliga
 
 `ISS_BULK_COPY=0` permite comparar com a cópia antiga em blocos de 16 KB; o padrão
 copia regiões integralmente mapeadas de uma vez, mantendo zero-fill de lacunas.
-`ISS_UPLOAD_WORKER=1` é experimental e não é habilitado por padrão. O teste
-`python pc-port/scripts/benchmark_uploads.py --bulk` compara cópia antiga/nova;
-sem `--bulk`, compara worker desligado/ligado. Ambos usam um seed idêntico de saves
-isolados e escrevem relatórios em `out/benchmarks/`. Não generalizar uma medição
-curta da abertura para desempenho de todo o jogo.
+`ISS_UPLOAD_WORKER=1` é experimental e não é habilitado por padrão. Não generalizar
+uma medição curta da abertura para desempenho de todo o jogo.
 
 ## Histórico do primeiro marco
 

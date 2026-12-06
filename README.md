@@ -166,7 +166,6 @@ The launcher sets all three from **SETTINGS > GRAPHICS**. The window keeps the p
 | `pc-port/tests/` | Runtime, controller and renderer unit tests |
 | `pc-port/launcher/` | The release launcher (C++, `scripts/build_release.py` packages it) |
 | `pc-port/third_party/` | `shadPS4-perf-local.patch`: the changes this port makes to its shadPS4 base |
-| `launcher/` | Older PowerShell launcher (development) |
 
 Local-only folders (git-ignored):
 - `research/`: the shadPS4 sources the renderer is built from.

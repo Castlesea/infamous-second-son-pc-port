@@ -10,6 +10,8 @@
 #define NOMINMAX
 #include <windows.h>
 #include <tlhelp32.h>
+#include <chrono>
+#include <cwchar>
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -248,10 +250,130 @@ void Watch(uint64_t threshold_ms) {
 
 } // namespace
 
+// ISS_CP_SAMPLE=path (diagnosis, 2026-12-05): about every millisecond the command processor
+// thread ("shadPS4:GpuCommandProcessor") is suspended and its stack unwound (as the freeze dumps
+// do); each sample is a line "steady_clock ns, the return addresses" in path, after a module table
+// ("M base size name"). Put next to ISS_FRAME_TS (the same clock), it says where the command
+// processor spent a slow frame: in which function, and whether working or waiting.
+} // namespace iss::freeze_watchdog
+extern "C" void IssPreciseSleepUs(unsigned us); // bridge.cpp
+namespace iss::freeze_watchdog {
+void SampleCommandProcessor(std::string path) {
+    SetThreadDescription(GetCurrentThread(), L"ISS:CpSampler");
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return;
+    std::setvbuf(f, nullptr, _IOFBF, 1 << 20);
+    // ISS_CP_SAMPLE_THREADS (2026-12-05): a comma list of thread descriptions to sample instead of
+    // the command processor alone, e.g. "guest:main,shadPS4:GpuCommandProcessor" (guest threads
+    // are named "guest:<PS4 name>" by src/threads.c, the game's main thread "guest:main" by
+    // src/gpu.c). With more than one thread each line starts "T<index> " (index in the list); with
+    // one, the lines keep the old format. The sampler waits up to 30 s for every name, then
+    // samples the ones it found.
+    std::vector<std::wstring> wanted;
+    {
+        const char* list = std::getenv("ISS_CP_SAMPLE_THREADS");
+        std::string s = list && *list ? list : "shadPS4:GpuCommandProcessor";
+        for (size_t at = 0; at <= s.size();) {
+            size_t comma = s.find(',', at);
+            if (comma == std::string::npos) comma = s.size();
+            if (comma > at) {
+                const std::string one = s.substr(at, comma - at);
+                wchar_t w[256] = L"";
+                MultiByteToWideChar(CP_UTF8, 0, one.c_str(), -1, w, 256);
+                wanted.push_back(w);
+            }
+            at = comma + 1;
+        }
+    }
+    std::vector<HANDLE> threads(wanted.size(), nullptr);
+    for (int tries = 0; tries < 60; ++tries) {
+        Sleep(500);
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snapshot == INVALID_HANDLE_VALUE) continue;
+        THREADENTRY32 entry{sizeof(entry)};
+        const DWORD pid = GetCurrentProcessId();
+        for (BOOL more = Thread32First(snapshot, &entry); more; more = Thread32Next(snapshot, &entry)) {
+            if (entry.th32OwnerProcessID != pid) continue;
+            HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                                       FALSE, entry.th32ThreadID);
+            if (!thread) continue;
+            bool kept = false;
+            PWSTR name = nullptr;
+            if (SUCCEEDED(GetThreadDescription(thread, &name)) && name) {
+                for (size_t i = 0; i < wanted.size(); ++i)
+                    if (!threads[i] && wanted[i] == name) {
+                        threads[i] = thread;
+                        kept = true;
+                        break;
+                    }
+                LocalFree(name);
+            }
+            if (!kept) CloseHandle(thread);
+        }
+        CloseHandle(snapshot);
+        if (std::all_of(threads.begin(), threads.end(), [](HANDLE h) { return h != nullptr; })) break;
+    }
+    const bool multi = threads.size() > 1;
+    if (!std::any_of(threads.begin(), threads.end(), [](HANDLE h) { return h != nullptr; })) {
+        std::fprintf(stderr, "CP_SAMPLE: no thread found\n");
+        std::fclose(f);
+        return;
+    }
+    std::vector<Range> modules = ModuleRanges();
+    {
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+        MODULEENTRY32W entry{sizeof(entry)};
+        for (BOOL more = snapshot != INVALID_HANDLE_VALUE && Module32FirstW(snapshot, &entry); more;
+             more = Module32NextW(snapshot, &entry)) {
+            char name[260] = "";
+            WideCharToMultiByte(CP_UTF8, 0, entry.szModule, -1, name, sizeof(name), nullptr, nullptr);
+            std::fprintf(f, "M %llx %lx %s\n", (unsigned long long)reinterpret_cast<uint64_t>(entry.modBaseAddr),
+                         entry.modBaseSize, name);
+        }
+        if (snapshot != INVALID_HANDLE_VALUE) CloseHandle(snapshot);
+        std::fprintf(f, "G %llx\n", (unsigned long long)g_image_base);
+    }
+    std::fprintf(stderr, "CP_SAMPLE on: %s\n", path.c_str());
+    for (size_t i = 0; i < threads.size(); ++i) {
+        char name[256] = "";
+        WideCharToMultiByte(CP_UTF8, 0, wanted[i].c_str(), -1, name, sizeof(name), nullptr, nullptr);
+        std::fprintf(stderr, "CP_SAMPLE thread T%zu %s %s\n", i, name, threads[i] ? "found" : "NOT FOUND");
+    }
+    for (uint64_t n = 0;; ++n) {
+        IssPreciseSleepUs(1000);
+        bool alive = false;
+        for (size_t t = 0; t < threads.size(); ++t) {
+            HANDLE h = threads[t];
+            if (!h) continue;
+            ThreadStack s;
+            if (SuspendThread(h) == DWORD(-1)) {
+                threads[t] = nullptr;
+                continue;
+            }
+            alive = true;
+            CONTEXT context{};
+            context.ContextFlags = CONTEXT_FULL;
+            const auto now = std::chrono::steady_clock::now().time_since_epoch();
+            if (GetThreadContext(h, &context)) Unwind(context, modules, s);
+            ResumeThread(h);
+            if (multi) std::fprintf(f, "T%zu ", t);
+            std::fprintf(f, "%llu",
+                         (unsigned long long)std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+            for (int i = 0; i < std::min(s.count, 24); ++i) std::fprintf(f, " %llx", (unsigned long long)s.frames[i]);
+            std::fputc('\n', f);
+        }
+        if (!alive) break;
+        if ((n & 4095) == 0) std::fflush(f);
+    }
+    std::fclose(f);
+}
+
 void OnPresent() {
     g_last_present_ms.store(NowMs(), std::memory_order_relaxed);
     g_presents.fetch_add(1, std::memory_order_relaxed);
     if (g_started.load(std::memory_order_relaxed) || g_started.exchange(true)) return;
+    if (const char* sample = std::getenv("ISS_CP_SAMPLE"); sample && *sample)
+        std::thread(SampleCommandProcessor, std::string(sample)).detach();
     const char* p = std::getenv("ISS_FREEZE_WATCHDOG_MS");
     const uint64_t threshold = p && *p ? std::strtoull(p, nullptr, 10) : 0;
     if (threshold) std::thread(Watch, threshold).detach();

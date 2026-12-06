@@ -48,6 +48,9 @@ public:
     /// Allocate dedicated buffers before first use; they remain available until used once.
     void PrewarmLarge(u64 size, VideoCore::MemoryType type, u32 count);
 
+    /// Creates a ring's blocks (as its first use would) before the game runs. Returns the count.
+    size_t PrewarmRing(VideoCore::MemoryType type);
+
     /// Releases a deferred allocation. It becomes reusable once the current tick completes.
     void FreeDeferred(const StagingBufferRef& ref);
 
