@@ -14,7 +14,9 @@ An experimental native Windows port of the PS4 game *inFAMOUS Second Son*.
 
 **[⬇ Download](https://github.com/Castlesea/infamous-second-son-pc-port/releases)** · **[▶ Video showcase](https://youtu.be/V8LJlxHLb_Q)** · **[Report a problem](https://github.com/Castlesea/infamous-second-son-pc-port/issues/new/choose)**
 
-<a href="https://recomplauncher.com/game/infamous-second-son-pc-port"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+Or get it on RecompLauncher, which sets it up and keeps it updated for you:
+
+[![Get it on RecompLauncher](https://recomplauncher.com/assets/press/launcher/badge-dark.svg)](https://recomplauncher.com/game/infamous-second-son-pc-port)
 
 ## Quick start
 
